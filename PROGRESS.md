@@ -37,3 +37,24 @@
 - Open issues: collision import/decomposition and whole-board mjlab assembly
   remain for stage 7; these geometry tests do not claim MuJoCo contact parity.
   CUDA was unavailable inside the sandbox; all stage 2 computation used CPU.
+
+## Stage 3 — Robot and sensor adapters
+
+- Selected the external nominal mjlab G1 and mapped all 29 joints, actuator
+  effort/velocity limits (including 5020 waist/ankle families), default pose,
+  root height, masses, aliases and per-joint action scales.
+- Added raw clipping before the robot transform, inclusive reset-time delay
+  0..1 with processed-action history seeded on reset and advanced per physics
+  application; all-link four-sample contacts/timers and ten separate pair
+  sensors (eight torso/arm pairs); source history transpose and pair-norm sum.
+- Added ij/yx scan rays, world-frame per-env drift, separate body/drift versus
+  20 m launch reference, invalid-ray fill, xyz mapping noise; added lazy FD
+  acceleration with elapsed time and two-update reset blanking.
+- Tests: `OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/ame2-mpl .venv/bin/python -m
+  unittest discover -s tests -p test_adapters.py -v` — 7 CPU tests passed.
+  Included pinned mjlab ray preparation with yaw/drift and repeated updates,
+  source-grid association on a sloped surface, clipping versus scaling,
+  subset resets, non-cancelling pair aggregation and exact nominal manifest.
+- Open issues: actual simulator sensor wiring, scan freshness at reward time,
+  applied torque mapping and a bounded reset/step smoke remain for assembly.
+  No GPU computation or training has run.

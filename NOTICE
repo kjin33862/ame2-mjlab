@@ -68,3 +68,15 @@ Stage 2 actual adaptations (targets relative to src/ame2_mjlab/):
   mesh/patch arrays and fixtures are not stored in Git.
 A and I revisions are those listed above and in PORT.md. Original BSD headers
 are retained; full Isaac license is in LICENSES/isaaclab-BSD-3-Clause.txt.
+
+Stage 3 actual adaptations (targets relative to src/ame2_mjlab/):
+- mdp/actions.py <- A ame2/ame2/tasks/mdp/actions.py, inclusive reset delay,
+  processed-action history seeding and physics-substep history advancement.
+- sensors/acceleration.py <- A ame2/ame2/tasks/mdp/acceleration.py, lazy link
+  finite differences, elapsed sensor time, COM reset seed and two-update blanking.
+- sensors/height_scan.py <- A ame2/ame2/tasks/mdp/observations.py mapping/void
+  kernels and I ray grid/reference conventions, with pinned mjlab ray adapters.
+- sensors/contacts.py maps pinned mjlab all-link and pair-filtered sensor APIs;
+  the aggregation formulas are derived from A tasks/mdp/rewards.py.
+- tasks/g1/robot.py selects the external mjlab asset and resolves its names and
+  ElectricActuator velocity specs. No nominal gain, pose or asset is replaced.
