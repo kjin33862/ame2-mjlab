@@ -1,0 +1,37 @@
+# Local environments and generated files
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+.env
+.env.*
+
+# Never commit data, motion assets, checkpoints, or logs.
+data/
+datasets/
+motions/
+checkpoints/
+logs/
+runs/
+outputs/
+wandb/
+videos/
+*.log
+*.pt
+*.pth
+*.ckpt
+*.jit
+*.onnx
+*.npz
+*.npy
+*.pkl
+*.h5
+*.hdf5
+*.bag
+*.usd
+*.usda
+*.usdc

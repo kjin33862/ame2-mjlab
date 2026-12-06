@@ -1,0 +1,46 @@
+[project]
+name = "ame2-mjlab"
+version = "0.0.1"
+description = "AME-2 G1 goal-reaching teacher port to mjlab (planning skeleton)"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
+dependencies = [
+  "mjlab[cu128]==1.4.0",
+  "mujoco==3.11.0",
+  "torch>=2.7.0,<2.10.0",
+  "rsl-rl-lib==5.4.0",
+  "tensordict",
+]
+
+[build-system]
+requires = ["uv_build>=0.8.19,<0.9.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ame2_mjlab"
+
+[tool.uv.sources]
+mjlab = { git = "https://github.com/mujocolab/mjlab", rev = "898a700514f8d3c92146ec158190e6f2e4d8c11a" }
+mujoco-warp = { git = "https://github.com/google-deepmind/mujoco_warp", rev = "88b55fc2696960b927bc12584994bb8412b36558" }
+warp-lang = { index = "nvidia", marker = "sys_platform != 'darwin'" }
+torch = [{ index = "pytorch-cu128", marker = "sys_platform != 'darwin'" }]
+
+[tool.uv]
+# Match the earlier project's lock, without its open-ended MuJoCo override.
+# Metadata only: do not install/upgrade dependencies on this laptop.
+override-dependencies = ["mujoco==3.11.0"]
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com/"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

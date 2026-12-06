@@ -1,0 +1,45 @@
+AME-2 on mjlab
+===============
+This repository is distributed under GPL-3.0-only; see LICENSE.
+
+AME-2 upstream: leggedrobotics/ame2_minimal
+https://github.com/leggedrobotics/ame2_minimal
+Revision: 34b6fe9eae6ff2c599ca6ecffa24c76e9bce8148 (34b6fe9)
+Upstream repository license: GPL-3.0.
+
+Files copied or adapted in this skeleton:
+- LICENSE <- upstream LICENSE (verbatim GPL version 3 license text).
+- PORT.md <- inventory and behavioral descriptions derived from the upstream
+  source files identified with file:line references in that document.
+- LICENSES/rsl_rl-BSD-3-Clause.txt <- upstream rsl_rl/LICENSE (verbatim).
+No AME-2 implementation files or robot assets have been copied into the package.
+
+Planned implementation adaptations (NOT PRESENT YET):
+- tasks/g1/env_cfg.py, tasks/g1/rl_cfg.py <- ame2/ame2/tasks/ame2_env_cfg.py,
+  ame2/ame2/tasks/agents/rsl_rl_ppo_cfg.py, ame2/ame2/tasks/__init__.py.
+- mdp/{actions,commands,observations,rewards,terminations,curriculums,events,symmetry}.py
+  <- corresponding files in ame2/ame2/tasks/mdp/.
+- sensors/acceleration.py <- ame2/ame2/tasks/mdp/acceleration.py.
+- terrains/{config,generators}.py <- ame2/ame2/tasks/{terrains,custom_terrains}.py.
+- learning/{models,modules}.py <- rsl_rl/rsl_rl/models/AME2_models.py,
+  rsl_rl/rsl_rl/modules/ame2_modules.py (teacher portions only).
+- learning/{ppo,storage,runner}.py <- rsl_rl/rsl_rl/algorithms/ppo.py,
+  rsl_rl/rsl_rl/storage/rollout_storage.py,
+  rsl_rl/rsl_rl/runners/on_policy_runner.py (teacher portions only).
+- learning/muon.py, if enabled <- rsl_rl/rsl_rl/utils/muon.py.
+All target paths above are relative to src/ame2_mjlab/. Update this notice with
+actual mappings and preserved copyright headers as each adaptation lands.
+
+Some upstream files retain Isaac Lab BSD-3-Clause headers, copyright
+2022-2025 or 2022-2026 The Isaac Lab Project Developers; preserve their original
+headers and applicable license text when adapting implementation.
+The bundled RSL-RL license credits ETH Zurich and NVIDIA CORPORATION & AFFILIATES
+(2026); its full terms are retained in LICENSES/rsl_rl-BSD-3-Clause.txt.
+
+Read-only design reference: ~/ame_mjlab_sgs, mine/condamp-h-goal at
+aa8f1c8b6e421de6a094f26948d5ba1a6187586f; no implementation copied in this step.
+mjlab remains an external Apache-2.0 dependency; no mjlab robot assets are vendored.
+
+Supplemental documentation reference (PORT.md only): Isaac Lab 2.3.2,
+isaac-sim/IsaacLab at a859a5f9d29c3afcfe05f77735e3aaf167c0894e.
+No Isaac Lab implementation is vendored by this skeleton.
