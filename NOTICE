@@ -51,3 +51,20 @@ mjlab remains an external Apache-2.0 dependency; no mjlab robot assets are vendo
 Supplemental documentation reference (PORT.md only): Isaac Lab 2.3.2,
 isaac-sim/IsaacLab at a859a5f9d29c3afcfe05f77735e3aaf167c0894e.
 No Isaac Lab implementation is vendored by this skeleton.
+
+Stage 2 actual adaptations (targets relative to src/ame2_mjlab/):
+- terrains/generators.py <- A ame2/ame2/tasks/custom_terrains.py, geometry
+  and configuration classes retained, replacing only Isaac imports.
+- terrains/config.py <- A ame2/ame2/tasks/terrains.py, all 16 entries retained.
+- terrains/height_field.py <- I terrains/height_field/utils.py (conversion and
+  steep-edge behavior retained).
+- terrains/geometry.py: make_border <- I terrains/trimesh/utils.py; local
+  dataclass configuration adapters replace the Isaac runtime dependency.
+- terrains/flat_patches.py <- I terrains/utils.py:find_flat_patches, adapted to
+  a local CPU Warp raycaster with identical ring/rejection rules.
+- terrains/allocation.py <- I terrains/terrain_generator.py column allocation,
+  per-row difficulty distribution, centering and placement semantics.
+- tests/source_fixtures.py reads source code in memory to check parity; generated
+  mesh/patch arrays and fixtures are not stored in Git.
+A and I revisions are those listed above and in PORT.md. Original BSD headers
+are retained; full Isaac license is in LICENSES/isaaclab-BSD-3-Clause.txt.

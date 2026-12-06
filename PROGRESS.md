@@ -17,3 +17,23 @@
   still needs the stage 7 bounded smoke. No GPU test or training has run.
   The supplemental Isaac revision is the fixture contract, not a claim about
   the exact unpinned runtime used by upstream.
+
+## Stage 2 — Terrain geometry and targets
+
+- Ported all 12 active and four zero-weight source families, preserving mesh
+  vertices/faces, disconnected pieces, steep-edge heightfield quantization,
+  holes, perturbed tops and returned spawn origins. Added source 60-column
+  assignment, all 600 row/column realizations, sampled row difficulty and
+  environment-column allocation. Kept 12 m tiles and the 10 m border config.
+- Added CPU Warp mesh rays and the inherited ring rejection sampler. Patches
+  are sampled before board translation, stored in memory and placed with the
+  source origin; missing target output never falls back to spawn.
+- Tests: 4 `test_terrain.py` tests and 4 `test_flat_patches.py` tests passed on
+  CPU with `OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/ame2-mpl .venv/bin/python -m
+  unittest discover -s tests -p '<file>' -v`. Compared geometry to live committed
+  source fixtures for 40 family/difficulty cases; checked patch validity for
+  those same cases, tilted surfaces, misses, sample distribution, and exact
+  source rejection output on a mesh with a hole. No generated data committed.
+- Open issues: collision import/decomposition and whole-board mjlab assembly
+  remain for stage 7; these geometry tests do not claim MuJoCo contact parity.
+  CUDA was unavailable inside the sandbox; all stage 2 computation used CPU.
