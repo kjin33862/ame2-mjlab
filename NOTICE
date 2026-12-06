@@ -98,3 +98,13 @@ Stage 4 actual adaptations (targets relative to src/ame2_mjlab/):
 - docs/body_selection_manifest.json and scripts/body_selection_manifest.py
   record model metadata/merged selectors, not motion data.
 No code from the ame_mjlab projects has been copied or imported.
+
+Stage 5 actual adaptations (targets relative to src/ame2_mjlab/):
+- learning/modules.py <- A rsl_rl/rsl_rl/modules/ame2_modules.py, tensor math
+  copied unchanged, including MLPs and math SDPA attention wrapper.
+- learning/models.py <- A rsl_rl/rsl_rl/models/AME2_models.py: AME2Model,
+  MoEModel and _TorchAME2Model only; dimensions/TensorDict factory adapted.
+  The export wrapper uses Identity on the unsquashed Gaussian mean instead of
+  calling a nonexistent Normal.as_deterministic_output_module method.
+  No student, gaze crop, normalization or auxiliary architecture is included.
+The upstream RSL-RL BSD terms are retained in LICENSES/rsl_rl-BSD-3-Clause.txt.

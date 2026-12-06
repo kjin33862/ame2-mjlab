@@ -79,3 +79,21 @@
 - Open issues: actual scene state/force extraction, reward-buffer capture and
   sensor freshness remain for task assembly. Simulator friction/merged-body
   differences are explicit; no trajectory parity is claimed. No training run.
+
+## Stage 5 — Networks
+
+- Copied the teacher AME-2 encoder/attention and dense soft-MoE tensor math;
+  adapted dimensions to prop 100, map 26x15x3, action 29, critic input 516,
+  16 experts and 23 reward outputs. Learned log std starts at zero (std 1).
+  Added an explicit fp32 factory; normalization remains a no-op.
+- Kept all 390 cells before 32-head attention. Parameter counts: actor
+  1,280,058; critic 9,162,112. Teacher TorchScript twin exports deterministic
+  means; corrected upstream wrapper's nonexistent method call on Normal.
+- Tests: `OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/ame2-mpl .venv/bin/python -m
+  unittest discover -s tests -p test_models.py -v` — 3 CPU tests passed:
+  real-shape forward/backward with finite gradients, exact actor/critic/attention
+  outputs after weight transfer against committed source, Gaussian shape/std/KL,
+  no normalization, full attention grid, TorchScript after sampling. ONNX remains
+  explicitly unsupported. No checkpoint or model artifact committed.
+- Open issues: PPO/rollout integration is next; GPU allocation/throughput remains
+  unmeasured and belongs to stage 8. No training or GPU computation has run.
