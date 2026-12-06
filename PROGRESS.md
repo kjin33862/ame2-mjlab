@@ -58,3 +58,24 @@
 - Open issues: actual simulator sensor wiring, scan freshness at reward time,
   applied torque mapping and a bounded reset/step smoke remain for assembly.
   No GPU computation or training has run.
+
+## Stage 4 — Goal MDP
+
+- Implemented all 23 ordered reward rates with exact source constants/weights,
+  five termination guards, goal cone sampler/pose command, teacher prop/critic
+  groups, reset distributions, startup model-field randomization, three source
+  schedules, persistent terrain EMA and name/axis-based critic reflection.
+- Persisted body selections, reward ordering and merged head/contour aliases.
+  Reconciled source COM velocities, link positions and COM reset writes.
+  Documented the effective MuJoCo friction/priority rule in docs/parity.md.
+- Tests: `OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/ame2-mpl .venv/bin/python -m
+  unittest discover -s tests -p test_mdp.py -v` — 11 CPU tests passed. Compared
+  all 23 rates and five termination outputs to committed A functions on synthetic
+  state; checked weights/order against A config, goal observation outputs,
+  snapshot stagnation, hip/foot pairing, schedules, cone probabilities/fallback,
+  EMA persistence, reset/default-zero wrists, startup field subsets and reflection.
+  Exercised the pinned mjlab reset method to prove ending-goal curriculum runs
+  before command resampling and episode-counter reset.
+- Open issues: actual scene state/force extraction, reward-buffer capture and
+  sensor freshness remain for task assembly. Simulator friction/merged-body
+  differences are explicit; no trajectory parity is claimed. No training run.

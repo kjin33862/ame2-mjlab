@@ -1,0 +1,236 @@
+{
+  "aliases": {
+    "base": "pelvis",
+    "pelvis_contour_link": "pelvis",
+    "head_link": "torso_link"
+  },
+  "merged_contributions": "Head with torso; pelvis contour with pelvis. Count each parent once; separate source forces cannot be reconstructed.",
+  "all_link_costs": [
+    "pelvis",
+    "left_hip_pitch_link",
+    "left_hip_roll_link",
+    "left_hip_yaw_link",
+    "left_knee_link",
+    "left_ankle_pitch_link",
+    "left_ankle_roll_link",
+    "right_hip_pitch_link",
+    "right_hip_roll_link",
+    "right_hip_yaw_link",
+    "right_knee_link",
+    "right_ankle_pitch_link",
+    "right_ankle_roll_link",
+    "waist_yaw_link",
+    "waist_roll_link",
+    "torso_link",
+    "left_shoulder_pitch_link",
+    "left_shoulder_roll_link",
+    "left_shoulder_yaw_link",
+    "left_elbow_link",
+    "left_wrist_roll_link",
+    "left_wrist_pitch_link",
+    "left_wrist_yaw_link",
+    "right_shoulder_pitch_link",
+    "right_shoulder_roll_link",
+    "right_shoulder_yaw_link",
+    "right_elbow_link",
+    "right_wrist_roll_link",
+    "right_wrist_pitch_link",
+    "right_wrist_yaw_link"
+  ],
+  "non_foot_contacts": [
+    "pelvis",
+    "left_hip_pitch_link",
+    "left_hip_roll_link",
+    "left_hip_yaw_link",
+    "left_knee_link",
+    "right_hip_pitch_link",
+    "right_hip_roll_link",
+    "right_hip_yaw_link",
+    "right_knee_link",
+    "waist_yaw_link",
+    "waist_roll_link",
+    "torso_link",
+    "left_shoulder_pitch_link",
+    "left_shoulder_roll_link",
+    "left_shoulder_yaw_link",
+    "left_elbow_link",
+    "left_wrist_roll_link",
+    "left_wrist_pitch_link",
+    "left_wrist_yaw_link",
+    "right_shoulder_pitch_link",
+    "right_shoulder_roll_link",
+    "right_shoulder_yaw_link",
+    "right_elbow_link",
+    "right_wrist_roll_link",
+    "right_wrist_pitch_link",
+    "right_wrist_yaw_link"
+  ],
+  "acceleration_costs": [
+    "pelvis",
+    "left_hip_pitch_link",
+    "left_hip_roll_link",
+    "left_hip_yaw_link",
+    "left_knee_link",
+    "left_ankle_roll_link",
+    "right_hip_pitch_link",
+    "right_hip_roll_link",
+    "right_hip_yaw_link",
+    "right_knee_link",
+    "right_ankle_roll_link",
+    "waist_yaw_link",
+    "torso_link",
+    "left_shoulder_pitch_link",
+    "left_shoulder_roll_link",
+    "left_shoulder_yaw_link",
+    "left_elbow_link",
+    "left_wrist_pitch_link",
+    "left_wrist_yaw_link",
+    "right_shoulder_pitch_link",
+    "right_shoulder_roll_link",
+    "right_shoulder_yaw_link",
+    "right_elbow_link",
+    "right_wrist_pitch_link",
+    "right_wrist_yaw_link"
+  ],
+  "critic_contact_bodies": [
+    "pelvis",
+    "left_hip_pitch_link",
+    "left_hip_roll_link",
+    "left_hip_yaw_link",
+    "left_knee_link",
+    "left_ankle_roll_link",
+    "right_hip_pitch_link",
+    "right_hip_roll_link",
+    "right_hip_yaw_link",
+    "right_knee_link",
+    "right_ankle_roll_link",
+    "waist_yaw_link",
+    "torso_link",
+    "left_shoulder_pitch_link",
+    "left_shoulder_roll_link",
+    "left_shoulder_yaw_link",
+    "left_elbow_link",
+    "left_wrist_pitch_link",
+    "left_wrist_yaw_link",
+    "right_shoulder_pitch_link",
+    "right_shoulder_roll_link",
+    "right_shoulder_yaw_link",
+    "right_elbow_link",
+    "right_wrist_pitch_link",
+    "right_wrist_yaw_link"
+  ],
+  "hip_foot_pairs": [
+    [
+      "left_hip_pitch_link",
+      "left_ankle_roll_link"
+    ],
+    [
+      "right_hip_pitch_link",
+      "right_ankle_roll_link"
+    ]
+  ],
+  "upper_shaping_joints": [
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_joint",
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_joint"
+  ],
+  "ordered_reward_terms": [
+    {
+      "name": "ame2_position_tracking",
+      "weight": 100.0
+    },
+    {
+      "name": "ame2_heading_tracking",
+      "weight": 50.0
+    },
+    {
+      "name": "ame2_move2goal",
+      "weight": 5.0
+    },
+    {
+      "name": "ame2_standatgoal",
+      "weight": 5.0
+    },
+    {
+      "name": "early_termination_penalty",
+      "weight": -500.0
+    },
+    {
+      "name": "undesired_spinning",
+      "weight": -1.0
+    },
+    {
+      "name": "undesired_leaping",
+      "weight": -1.0
+    },
+    {
+      "name": "undesired_non_foot_contacts",
+      "weight": -1.0
+    },
+    {
+      "name": "undesired_stumbling",
+      "weight": -1.0
+    },
+    {
+      "name": "undesired_slippage",
+      "weight": -1.0
+    },
+    {
+      "name": "undesired_self_col_knee",
+      "weight": -1.0
+    },
+    {
+      "name": "undesired_self_col_torso",
+      "weight": -1.0
+    },
+    {
+      "name": "undesired_self_col_ankle",
+      "weight": -1.0
+    },
+    {
+      "name": "base_roll_rate",
+      "weight": -0.1
+    },
+    {
+      "name": "joint_regularization",
+      "weight": -0.001
+    },
+    {
+      "name": "action_smoothness",
+      "weight": -0.01
+    },
+    {
+      "name": "link_contact_forces",
+      "weight": -1e-05
+    },
+    {
+      "name": "body_lin_acc_l1",
+      "weight": -0.001
+    },
+    {
+      "name": "joint_pos_limits",
+      "weight": -1000.0
+    },
+    {
+      "name": "joint_vel_limits",
+      "weight": -1.0
+    },
+    {
+      "name": "joint_torque_limits",
+      "weight": -1.0
+    },
+    {
+      "name": "ame2_optional_uppershaping",
+      "weight": -1.0
+    },
+    {
+      "name": "ame2_optional_foot_shaping",
+      "weight": -1.0
+    }
+  ]
+}

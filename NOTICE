@@ -80,3 +80,21 @@ Stage 3 actual adaptations (targets relative to src/ame2_mjlab/):
   the aggregation formulas are derived from A tasks/mdp/rewards.py.
 - tasks/g1/robot.py selects the external mjlab asset and resolves its names and
   ElectricActuator velocity specs. No nominal gain, pose or asset is replaced.
+
+Stage 4 actual adaptations (targets relative to src/ame2_mjlab/):
+- mdp/rewards.py <- all active functions in A tasks/mdp/rewards.py; source
+  formula/weight/order parity is checked against committed code/config fixtures.
+- mdp/terminations.py <- A tasks/mdp/terminations.py, all five active guards.
+- mdp/commands.py <- A tasks/mdp/commands.py and I pose_2d_command.py inherited
+  pose updates/metrics; sampling is vectorized without changing probabilities.
+- mdp/observations.py <- A tasks/mdp/observations.py, teacher groups only.
+- mdp/curriculums.py <- A tasks/mdp/curriculums.py active teacher schedules and
+  goal terrain ladder; I terrain_importer.py rollover and explicit reset wiring.
+- mdp/events.py <- A tasks/mdp/events.py active startup/reset distributions,
+  mapped onto mjlab model fields and explicit link-pose/COM-velocity writes.
+- mdp/symmetry.py <- A tasks/mdp/symmetry.py reflection conventions, replacing
+  hard-coded offsets with the actual 29-joint axes/body manifest.
+- mdp/state.py is a local simulator boundary; no upstream simulator is imported.
+- docs/body_selection_manifest.json and scripts/body_selection_manifest.py
+  record model metadata/merged selectors, not motion data.
+No code from the ame_mjlab projects has been copied or imported.

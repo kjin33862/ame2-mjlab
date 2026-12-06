@@ -78,3 +78,29 @@ evidence of GPU compatibility; bounded reset/step smoke remains required.
 The CPU-compiled model has 29 joints, 30 bodies, 25 mass-selected critic
 contact bodies, and critic dimension 516. Direct dependency versions are
 recorded in the manifest; all transitive versions are in uv.lock.
+
+## MDP boundary and effective contact rule
+
+Reset velocities are source COM velocities. The adapter writes the link pose
+and then calls mjlab's COM velocity writer; its combined root-state writer
+would interpret the same six values as link velocities. Body link positions
+feed the lazy FD sensor; COM velocities seed its history and feed slip/move
+costs. `body_selection_manifest.json` records every active selector and merged
+parent contribution; wrists enter all-joint/body terms but not upper shaping.
+
+MuJoCo uses the sampled dynamic coefficient for its single sliding friction.
+The 64 source static/dynamic/restitution buckets are retained in runtime
+metadata. Terrain friction is 1; mjlab feet retain priority 1 and condim 3,
+so foot friction wins against priority-0 terrain. Other robot contacts retain
+mjlab condim 1 (no tangential friction); at equal priority MuJoCo's default
+friction mixing takes the elementwise maximum. Separate PhysX static/dynamic
+and multiply combination cannot be reproduced. Restitution remains zero in
+source sampling; MuJoCo's default damped soft contact replaces that model.
+No extra pushes, collider-offset event, assistance, or goal-distance schedule
+is enabled.
+
+The pinned mjlab `_reset_idx` was exercised with controlled managers: the
+terrain curriculum reads and clones the ending command/time before command
+resampling and episode counter reset. Promotion used the ending goal even when
+the subsequent command reset replaced it with a distant target. Actual scene
+and reward-buffer wiring are checked again during task assembly.
