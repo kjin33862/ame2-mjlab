@@ -1,0 +1,132 @@
+# Copyright (c) 2021-2026, ETH Zurich and NVIDIA CORPORATION
+# All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Local AME-2 teacher PPO: Adam, fp32, per-term values, critic-only reflection."""
+from dataclasses import dataclass
+from itertools import chain
+import torch
+from tensordict import TensorDict
+
+
+@dataclass(frozen=True)
+class PPOCfg:
+    num_learning_epochs: int = 5
+    num_mini_batches: int = 4
+    learning_rate: float = 1e-3
+    clip_param: float = .2
+    desired_kl: float = .01
+    value_loss_coef: float = 1.
+    max_grad_norm: float = 1.
+    gamma: float = .99
+    lam: float = .95
+    entropy_coef: float = .004
+    ent_coef_decay: float = .9999
+    min_ent_coef: float = .001
+    renorm_max_value_loss: float = 100.
+    optimizer: str = 'Adam'
+    precision: str = 'fp32'
+
+
+def bootstrap_components(scalar_reward, components, values, time_outs, gamma=.99):
+    if components.shape != values.shape:
+        raise ValueError('Reward components and value-head shapes differ')
+    torch.testing.assert_close(components.sum(-1), scalar_reward, rtol=1e-5, atol=1e-5)
+    return components.clone()+gamma*values*time_outs[:, None].to(values.dtype)
+
+
+def adaptive_lr(lr, kl, target=.01):
+    if kl > 2*target:
+        return max(1e-5, lr/1.5)
+    if 0 < kl < target/2:
+        return min(1e-3, lr*1.5)
+    return lr
+
+
+def clipped_value_loss(values, old_values, returns, clip=.2, renorm=100.):
+    clipped = old_values+(values-old_values).clamp(-clip, clip)
+    loss = torch.maximum((values-returns).square(), (clipped-returns).square()).mean()
+    if loss.detach().item() > renorm:
+        loss = loss*(renorm/loss.detach())
+    return loss
+
+
+class PPO:
+    def __init__(self, actor, critic, storage, reflection, cfg=PPOCfg()):
+        if cfg.optimizer != 'Adam' or cfg.precision != 'fp32':
+            raise ValueError('This baseline requires Adam and fp32')
+        self.actor, self.critic, self.storage = actor, critic, storage
+        self.reflection, self.cfg = reflection, cfg
+        self.learning_rate = cfg.learning_rate
+        self.entropy_coef = cfg.entropy_coef
+        self.completed_updates = 0
+        self.optimizer = torch.optim.Adam(chain(actor.parameters(), critic.parameters()), lr=self.learning_rate)
+        self.pending = None
+
+    @torch.no_grad()
+    def act(self, obs):
+        actions = self.actor(obs, stochastic_output=True)
+        values = self.critic(obs)
+        self.pending = (obs, actions, values, self.actor.get_output_log_prob(actions),
+                        self.actor.output_distribution_params)
+        return actions
+
+    @torch.no_grad()
+    def process_step(self, scalar_reward, dones, extras):
+        if tuple(extras['reward_names']) != self.storage.reward_names:
+            raise ValueError('Ordered reward names changed')
+        obs, actions, values, log_prob, params = self.pending
+        rewards = bootstrap_components(scalar_reward, extras['reward_components'], values, extras['time_outs'], self.cfg.gamma)
+        self.storage.add(obs, actions, values, log_prob, params, rewards, dones)
+        self.pending = None
+
+    def update(self):
+        cfg = self.cfg
+        metrics = dict(value=0., surrogate=0., entropy=0.)
+        for batch in self.storage.batches(cfg.num_mini_batches, cfg.num_learning_epochs):
+            # The actor sees the original batch only. Only the critic is doubled.
+            original = batch.observations['critic']
+            critic_obs = TensorDict({'critic': torch.cat((original, self.reflection(original)), 0)},
+                                    batch_size=[len(original)*2], device=original.device)
+            old_values = batch.values.repeat(2, 1)
+            returns = batch.returns.repeat(2, 1)
+            self.actor(batch.observations, stochastic_output=True)
+            log_prob = self.actor.get_output_log_prob(batch.actions)
+            values = self.critic(critic_obs)
+            with torch.no_grad():
+                kl = self.actor.get_kl_divergence(batch.old_params, self.actor.output_distribution_params).mean().item()
+                self.learning_rate = adaptive_lr(self.learning_rate, kl, cfg.desired_kl)
+                for group in self.optimizer.param_groups:
+                    group['lr'] = self.learning_rate
+            ratio = torch.exp(log_prob-batch.old_log_prob.squeeze(-1))
+            advantage = batch.advantages.squeeze(-1)
+            surrogate = torch.maximum(-advantage*ratio, -advantage*ratio.clamp(1-cfg.clip_param, 1+cfg.clip_param)).mean()
+            value_loss = clipped_value_loss(values, old_values, returns, cfg.clip_param, cfg.renorm_max_value_loss)
+            entropy = self.actor.output_entropy.mean()
+            loss = surrogate+cfg.value_loss_coef*value_loss-self.entropy_coef*entropy
+            self.optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
+            self.optimizer.step()
+            metrics['value'] += value_loss.item()
+            metrics['surrogate'] += surrogate.item()
+            metrics['entropy'] += entropy.item()
+        self.storage.clear()
+        self.completed_updates += 1
+        self.entropy_coef = max(cfg.min_ent_coef, self.entropy_coef*cfg.ent_coef_decay)
+        return {k: v/(cfg.num_learning_epochs*cfg.num_mini_batches) for k, v in metrics.items()}
+
+    def state_dict(self):
+        return dict(actor=self.actor.state_dict(), critic=self.critic.state_dict(), optimizer=self.optimizer.state_dict(),
+                    learning_rate=self.learning_rate, entropy_coef=self.entropy_coef,
+                    completed_updates=self.completed_updates, optimizer_name='Adam', precision='fp32')
+
+    def load_state_dict(self, state):
+        if state['optimizer_name'] != 'Adam' or state['precision'] != 'fp32':
+            raise ValueError('Optimizer/precision checkpoint mismatch')
+        self.actor.load_state_dict(state['actor'])
+        self.critic.load_state_dict(state['critic'])
+        self.optimizer.load_state_dict(state['optimizer'])
+        self.learning_rate = state['learning_rate']
+        self.entropy_coef = state['entropy_coef']
+        self.completed_updates = state['completed_updates']

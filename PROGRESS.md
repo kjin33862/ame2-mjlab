@@ -97,3 +97,26 @@
   explicitly unsupported. No checkpoint or model artifact committed.
 - Open issues: PPO/rollout integration is next; GPU allocation/throughput remains
   unmeasured and belongs to stage 8. No training or GPU computation has run.
+
+## Stage 6 — PPO integration
+
+- Added local teacher rollout storage/PPO/runner: [T,N,23] rewards, values and
+  returns; summed single policy advantage normalized once with sample std;
+  cloned weighted/dt-scaled reward bridge with scalar-sum assertion and source
+  timeout bootstrap. Kept the source epoch/minibatch permutation behavior.
+- Implemented critic-only original+mirror augmentation, clipped surrogate/value
+  losses, gradient renorm above 100, separate actor/critic norm-1 clipping,
+  adaptive KL LR boundaries, entropy decay once per update, Adam and fp32.
+- Added checkpoint guards for ordered rewards, joint/body/contact ordering,
+  source hashes and optimizer/precision. Save/load preserves completed update,
+  entropy, adaptive LR, optimizer and RNG; teacher export carries metadata.
+- Tests: `OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/ame2-mpl .venv/bin/python -m
+  unittest discover -s tests -p test_ppo.py -v` — 5 CPU tests passed. GAE and
+  combined normalization match committed source exactly; tested timeout clone
+  and scalar bridge, value-loss gradient renorm, KL boundaries, actor versus
+  doubled critic batches, entropy cadence/floor, metadata rejection and exact
+  parameter continuity on the next synthetic update after checkpoint resume.
+- Open issues: task reward-buffer capture before auto-reset and actual CLI/
+  environment integration remain for stage 7. Resume restores learning state;
+  it does not claim exact simulator trajectory replay. Synthetic CPU updates
+  were unit tests, not environment training. No GPU computation has run.

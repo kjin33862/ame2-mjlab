@@ -108,3 +108,14 @@ Stage 5 actual adaptations (targets relative to src/ame2_mjlab/):
   calling a nonexistent Normal.as_deterministic_output_module method.
   No student, gaze crop, normalization or auxiliary architecture is included.
 The upstream RSL-RL BSD terms are retained in LICENSES/rsl_rl-BSD-3-Clause.txt.
+
+Stage 6 actual adaptations (targets relative to src/ame2_mjlab/):
+- learning/storage.py <- A rsl_rl/rsl_rl/storage/rollout_storage.py teacher RL
+  buffers/minibatches; source GAE from algorithms/ppo.py.
+- learning/ppo.py <- A rsl_rl/rsl_rl/algorithms/ppo.py teacher loss/update,
+  optimizer, timeout bridge, per-head values and critic-only symmetry paths.
+- learning/runner.py <- A rsl_rl/rsl_rl/runners/on_policy_runner.py teacher
+  rollout/save/load/export flow, with local metadata guards, exact completed
+  updates/entropy/LR state and RNG preservation. No distributed, RND, AMP,
+  distillation or Muon implementation is included.
+Original ETH Zurich/NVIDIA BSD headers are preserved on these adaptations.

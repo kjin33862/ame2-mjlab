@@ -1,0 +1,107 @@
+# Copyright (c) 2021-2026, ETH Zurich and NVIDIA CORPORATION
+# All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Local teacher runner; checkpoints/logs are runtime artifacts only."""
+from dataclasses import asdict
+import json
+from pathlib import Path
+import torch
+from .models import build_models
+from .ppo import PPO, PPOCfg
+from .storage import RolloutStorage
+from ame2_mjlab.mdp.rewards import REWARD_NAMES
+from ame2_mjlab.mdp.symmetry import CriticReflection
+from ame2_mjlab.tasks.g1.robot import nominal_layout
+
+SOURCE_HASHES = dict(ame2='34b6fe9eae6ff2c599ca6ecffa24c76e9bce8148',
+                     mjlab='898a700514f8d3c92146ec158190e6f2e4d8c11a',
+                     mujoco_warp='88b55fc2696960b927bc12584994bb8412b36558',
+                     isaac_fixture='a859a5f9d29c3afcfe05f77735e3aaf167c0894e')
+
+
+def checkpoint_metadata(layout, reward_names=REWARD_NAMES):
+    return dict(reward_names=list(reward_names), joint_names=list(layout.joint_names),
+                body_names=list(layout.body_names), contact_names=list(layout.contact_names),
+                source_hashes=SOURCE_HASHES, optimizer='Adam', precision='fp32')
+
+
+class TeacherRunner:
+    def __init__(self, env, train_cfg, log_dir=None, device='cpu'):
+        self.env, self.cfg, self.device = env, train_cfg, device
+        self.log_dir = Path(log_dir) if log_dir else None
+        self.layout = nominal_layout()
+        raw = getattr(env, 'unwrapped', env)
+        names = tuple(raw.reward_manager.active_terms)
+        if names != REWARD_NAMES:
+            raise ValueError('Expected the exact 23-term teacher reward order')
+        self.metadata = checkpoint_metadata(self.layout, names)
+        actor, critic = build_models(self.layout.critic_dim, device)
+        obs = env.get_observations().to(device)
+        self.storage = RolloutStorage(train_cfg['num_steps_per_env'], obs, names)
+        self.alg = PPO(actor, critic, self.storage, CriticReflection(self.layout), PPOCfg())
+        self.current_learning_iteration = 0
+        self.writer = None
+
+    def learn(self, num_learning_iterations, init_at_random_ep_len=False):
+        if init_at_random_ep_len:
+            raw = getattr(self.env, 'unwrapped', self.env)
+            raw.episode_length_buf[:] = torch.randint_like(raw.episode_length_buf, high=raw.max_episode_length)
+        if self.log_dir:
+            from torch.utils.tensorboard import SummaryWriter
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self.writer = SummaryWriter(str(self.log_dir))
+            (self.log_dir/'run_metadata.json').write_text(json.dumps(dict(config=self.cfg, **self.metadata), indent=2))
+        self.alg.actor.train(); self.alg.critic.train()
+        obs = self.env.get_observations().to(self.device)
+        end = self.current_learning_iteration+num_learning_iterations
+        try:
+            for iteration in range(self.current_learning_iteration, end):
+                with torch.inference_mode():
+                    for _ in range(self.cfg['num_steps_per_env']):
+                        actions = self.alg.act(obs)
+                        next_obs, rewards, dones, extras = self.env.step(actions)
+                        if not torch.isfinite(rewards).all() or not all(torch.isfinite(v).all() for v in next_obs.values()):
+                            raise FloatingPointError('Non-finite environment transition')
+                        self.alg.process_step(rewards.to(self.device), dones.to(self.device),
+                            {**extras, 'reward_components': extras['reward_components'].to(self.device),
+                             'time_outs': extras['time_outs'].to(self.device)})
+                        obs = next_obs.to(self.device)
+                    self.storage.compute_returns(self.alg.critic(obs))
+                metrics = self.alg.update()
+                self.current_learning_iteration = iteration+1
+                if self.writer:
+                    for key, value in metrics.items(): self.writer.add_scalar('Loss/'+key, value, iteration+1)
+                    self.writer.add_scalar('PPO/entropy_coef', self.alg.entropy_coef, iteration+1)
+                    self.writer.add_scalar('PPO/learning_rate', self.alg.learning_rate, iteration+1)
+                if self.log_dir and (iteration+1)%self.cfg['save_interval'] == 0:
+                    self.save(self.log_dir/f'model_{iteration+1}.pt')
+            if self.log_dir:
+                self.save(self.log_dir/f'model_{self.current_learning_iteration}.pt')
+        finally:
+            if self.writer: self.writer.close()
+
+    def save(self, path):
+        state = dict(algorithm=self.alg.state_dict(), metadata=self.metadata,
+                     iteration=self.current_learning_iteration, cpu_rng=torch.get_rng_state())
+        if torch.cuda.is_available(): state['cuda_rng'] = torch.cuda.get_rng_state_all()
+        torch.save(state, path)
+
+    def load(self, path, **kwargs):
+        state = torch.load(path, map_location=self.device, weights_only=False)
+        if state['metadata'] != self.metadata:
+            raise ValueError('Checkpoint reward/body/joint/source metadata mismatch')
+        self.alg.load_state_dict(state['algorithm'])
+        self.current_learning_iteration = state['iteration']
+        torch.set_rng_state(state['cpu_rng'].cpu())
+        if 'cuda_rng' in state and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all([v.cpu() for v in state['cuda_rng']])
+        return self.metadata
+
+    def get_inference_policy(self, device=None):
+        actor = self.alg.actor.to(device or self.device).eval()
+        return actor
+
+    def export(self, path):
+        path = Path(path)
+        torch.jit.script(self.alg.actor.as_jit().cpu().eval()).save(str(path))
+        path.with_suffix('.json').write_text(json.dumps(self.metadata, indent=2))
