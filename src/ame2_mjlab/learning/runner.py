@@ -38,7 +38,8 @@ class TeacherRunner:
         actor, critic = build_models(self.layout.critic_dim, device)
         obs = env.get_observations().to(device)
         self.storage = RolloutStorage(train_cfg['num_steps_per_env'], obs, names)
-        self.alg = PPO(actor, critic, self.storage, CriticReflection(self.layout), PPOCfg())
+        algorithm_cfg = PPOCfg(**train_cfg['algorithm']) if 'algorithm' in train_cfg else PPOCfg()
+        self.alg = PPO(actor, critic, self.storage, CriticReflection(self.layout), algorithm_cfg)
         self.current_learning_iteration = 0
         self.writer = None
 
@@ -56,10 +57,14 @@ class TeacherRunner:
         end = self.current_learning_iteration+num_learning_iterations
         try:
             for iteration in range(self.current_learning_iteration, end):
+                episode_logs = {}
                 with torch.inference_mode():
                     for _ in range(self.cfg['num_steps_per_env']):
                         actions = self.alg.act(obs)
                         next_obs, rewards, dones, extras = self.env.step(actions)
+                        for key, value in extras.get('log', {}).items():
+                            value = value.float().mean().item() if isinstance(value, torch.Tensor) else float(value)
+                            episode_logs.setdefault(key, []).append(value)
                         if not torch.isfinite(rewards).all() or not all(torch.isfinite(v).all() for v in next_obs.values()):
                             raise FloatingPointError('Non-finite environment transition')
                         self.alg.process_step(rewards.to(self.device), dones.to(self.device),
@@ -70,6 +75,8 @@ class TeacherRunner:
                 metrics = self.alg.update()
                 self.current_learning_iteration = iteration+1
                 if self.writer:
+                    for key, values in episode_logs.items():
+                        self.writer.add_scalar(key, sum(values)/len(values), iteration+1)
                     for key, value in metrics.items(): self.writer.add_scalar('Loss/'+key, value, iteration+1)
                     self.writer.add_scalar('PPO/entropy_coef', self.alg.entropy_coef, iteration+1)
                     self.writer.add_scalar('PPO/learning_rate', self.alg.learning_rate, iteration+1)

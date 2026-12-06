@@ -120,3 +120,37 @@
   environment integration remain for stage 7. Resume restores learning state;
   it does not claim exact simulator trajectory replay. Synthetic CPU updates
   were unit tests, not environment training. No GPU computation has run.
+
+## Stage 7 — Task assembly and CLI
+
+- Registered Ame2-G1/Ame2-G1-Lab and source play; added local train/play entry
+  points for the custom scene. Source is 4096 envs/5000 updates; lab is 1024
+  envs/10000 updates, with env count explicitly PROVISIONAL. Tests assert that
+  these are the only profile differences. Adam/fp32 and the full 10x60 board
+  remain in both. Added per-family curriculum metric logging and lab handoff docs.
+- Completed stage 2's deferred simulator collision importer: split convex pieces,
+  proved volume-preserving decomposition of closed nonconvex pieces, and exact
+  radius-zero static triangles for open heightfields. Preserved gaps, vertical
+  faces and empty space below source surfaces; no hull or spawn-target fallback.
+- Wired all-body/pair physical forces, source force-based contact timers, current
+  reward-time rays, COM reset writes and cloned 23-component rewards before
+  auto-reset. Added nonfinite/capacity checks. Static-flex backend compatibility
+  uses direct teacher sensors and skips only guarded zero passive spring terms;
+  no installed dependency code is patched. Details and limitations: docs/parity.md.
+- Pinned Warp 1.12.0 (the backend's declared minimum) after 1.20.0 failed backend
+  code generation. The primitive CPU backend step and both terrain paths pass.
+  MuJoCo remains 3.11.0; simulator Git pins are unchanged. All dependencies remain
+  confined to the repository .venv. Updated actual source/license mappings.
+- Tests: `OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/ame2-mpl .venv/bin/python -m
+  unittest discover -s tests -v` — all 48 CPU tests passed, no skips, in 18.368 s.
+  Assembly includes real closed/open terrain reset/steps, contacts/torques,
+  timeout capture, profile/registry checks and curriculum metric logging;
+  collision tests include native MuJoCo surface contacts and force decoding.
+  CLI smoke: 1 env, climb_up .55 fixture, 3 policy steps with real model inference,
+  8.443 s, observations [1,100]/[1,26,15,3]/[1,516], 23 heads, zero training
+  updates. This was CPU; VRAM is not applicable. No training or memory sweep ran.
+- Open issues: this execution environment exposes no CUDA device. Full 600-tile
+  runtime allocation, CUDA adapter correctness/capacities, throughput and 11 GB
+  fit are unmeasured. Stage 8 needs the lab 2080 Ti, a bounded full-board probe
+  harness including T=24 rollout and PPO backward allocation, then a measured
+  env-count decision before launch. See docs/validation.md and docs/lab_run.md.

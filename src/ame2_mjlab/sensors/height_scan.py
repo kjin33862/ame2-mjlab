@@ -37,6 +37,10 @@ class HeightScanSensor(RayCastSensor):
         ids = slice(None) if env_ids is None else env_ids
         self.drift[ids] = torch.empty_like(self.drift[ids]).uniform_(*self.cfg.drift_range)
 
+    def postprocess_rays(self):
+        super().postprocess_rays()
+        self._invalidate_cache()
+
     def prepare_rays(self):
         super().prepare_rays()
         # Source drift is world-frame translation, shared by ray starts and

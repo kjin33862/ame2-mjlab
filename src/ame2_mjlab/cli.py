@@ -1,0 +1,122 @@
+"""Local CLI wrappers for the custom terrain/environment and teacher runner."""
+import argparse
+from datetime import datetime
+import json
+from pathlib import Path
+import time
+
+
+def parser():
+    p = argparse.ArgumentParser()
+    p.add_argument('--profile', choices=('source', 'lab'), default='source')
+    p.add_argument('--device', default='cuda:0')
+    p.add_argument('--print-config', action='store_true')
+    return p
+
+
+def configure_cache():
+    import os
+    os.environ.setdefault('MPLCONFIGDIR', '/tmp/ame2-mpl')
+    import warp as wp
+    wp.config.kernel_cache_dir = os.environ.get('AME2_WARP_CACHE', '/tmp/ame2-warp')
+
+
+def smoke(profile, device, steps):
+    import torch
+    from .tasks.g1.env_cfg import make_env_cfg
+    from .tasks.g1.environment import Ame2Env
+    from .learning.models import build_models
+    if not 1 <= steps <= 20:
+        raise ValueError('Bounded smoke accepts 1..20 policy steps')
+    cfg = make_env_cfg(profile, smoke_fixture='climb_up')
+    cfg.scene.num_envs = 1
+    started = time.monotonic()
+    env = Ame2Env(cfg, device=device)
+    try:
+        obs, _ = env.reset()
+        from tensordict import TensorDict
+        actor, critic = build_models(516, device)
+        with torch.inference_mode():
+            for _ in range(steps):
+                batch = TensorDict(obs, batch_size=[1])
+                action = actor(batch)
+                values = critic(batch)
+                assert values.shape == (1, 23)
+                obs, reward, terminated, timeout, extras = env.step(action)
+                assert all(torch.isfinite(v).all() for v in obs.values())
+                torch.testing.assert_close(extras['reward_components'].sum(-1), reward)
+        evidence = dict(mode='smoke_only', fixture='one climb_up tile at difficulty .55; not the full training board',
+                        environments=1, policy_steps=steps, device=device,
+                        seconds=round(time.monotonic()-started, 3), observation_shapes={k: list(v.shape) for k, v in obs.items()},
+                        reward_heads=23, training_updates=0)
+        if str(device).startswith('cuda'):
+            torch.cuda.synchronize()
+            evidence['peak_torch_allocated_bytes'] = torch.cuda.max_memory_allocated(device)
+            evidence['free_total_device_bytes'] = list(torch.cuda.mem_get_info(device))
+        else:
+            evidence['vram'] = 'not applicable: CPU smoke'
+        evidence['seconds'] = round(time.monotonic()-started, 3)
+        print(json.dumps(evidence, indent=2))
+    finally:
+        env.close()
+
+
+def train():
+    p = parser()
+    p.add_argument('--smoke', action='store_true')
+    p.add_argument('--smoke-steps', type=int, default=3)
+    p.add_argument('--resume', type=Path)
+    p.add_argument('--log-dir', type=Path)
+    args = p.parse_args()
+    from .tasks.g1.rl_cfg import run_config, LAB_ENV_COUNT_STATUS
+    run = run_config(args.profile)
+    if args.print_config:
+        print(json.dumps(dict(profile=args.profile, run=run.to_dict(),
+                              lab_env_count_status=LAB_ENV_COUNT_STATUS,
+                              terrain_board=dict(rows=10, columns=60, tile_size=[12, 12])), indent=2))
+        return
+    configure_cache()
+    if args.smoke:
+        smoke(args.profile, args.device, args.smoke_steps)
+        return
+    from .tasks.g1.env_cfg import make_env_cfg
+    from .tasks.g1.environment import Ame2Env
+    from .learning.runner import TeacherRunner
+    from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
+    env = RslRlVecEnvWrapper(Ame2Env(make_env_cfg(args.profile), device=args.device), clip_actions=100.)
+    try:
+        log_dir = args.log_dir or Path('logs/ame2')/datetime.now().strftime('%Y%m%d_%H%M%S')
+        runner = TeacherRunner(env, run.to_dict(), str(log_dir), args.device)
+        if args.resume: runner.load(args.resume)
+        runner.learn(run.max_iterations, init_at_random_ep_len=True)
+    finally:
+        env.close()
+
+
+def play():
+    p = parser()
+    p.add_argument('--checkpoint', type=Path, required=True)
+    p.add_argument('--steps', type=int, default=800)
+    p.add_argument('--export', type=Path)
+    args = p.parse_args()
+    configure_cache()
+    from .tasks.g1.rl_cfg import run_config
+    from .tasks.g1.env_cfg import make_env_cfg
+    from .tasks.g1.environment import Ame2Env
+    from .learning.runner import TeacherRunner
+    from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
+    import torch
+    env = RslRlVecEnvWrapper(Ame2Env(make_env_cfg(args.profile, play=True), device=args.device), clip_actions=100.)
+    try:
+        runner = TeacherRunner(env, run_config(args.profile).to_dict(), device=args.device)
+        runner.load(args.checkpoint)
+        if args.export:
+            args.export.parent.mkdir(parents=True, exist_ok=True)
+            runner.export(args.export)
+        policy = runner.get_inference_policy()
+        obs = env.get_observations()
+        with torch.inference_mode():
+            for _ in range(args.steps):
+                obs, _, _, _ = env.step(policy(obs))
+    finally:
+        env.close()

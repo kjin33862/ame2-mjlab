@@ -20,6 +20,7 @@ def reset_samples(default_root, origins, default_q, soft_limits, yaw_limit):
     return root, q.clamp(soft_limits[..., 0], soft_limits[..., 1]), torch.zeros_like(q)
 
 
+@requires_model_fields('body_ipos')
 def reset_robot(env, env_ids):
     robot = env.scene['robot']
     d = robot.data

@@ -39,6 +39,7 @@ def critic_observation(s, scan_reference_z):
 
 
 def teacher_prop(env):
+    env.ame2_begin_observations()
     return proprioception(env.ame2_state(), env.cfg.ame2_corruption)
 
 

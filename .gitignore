@@ -35,3 +35,8 @@ videos/
 *.usd
 *.usda
 *.usdc
+
+# Native runtime crash dumps
+core
+core.*
+*.core

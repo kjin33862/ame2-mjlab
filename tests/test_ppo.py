@@ -158,3 +158,26 @@ class PpoTest(unittest.TestCase):
             self.assertEqual(resumed.completed_updates, 2)
             other.metadata = {**runner.metadata, 'reward_names': list(reversed(REWARD_NAMES))}
             with self.assertRaises(ValueError): other.load(path)
+
+
+    def test_runner_synthetic_rollout_logs_environment_metrics(self):
+        class Environment:
+            def get_observations(self): return fixed_observation()
+            def step(self, actions):
+                components = torch.full((4, 23), .01)
+                return fixed_observation(), components.sum(-1), torch.zeros(4, dtype=torch.bool), dict(
+                    reward_components=components, reward_names=REWARD_NAMES, time_outs=torch.zeros(4, dtype=torch.bool),
+                    log={'Log/TerrainLevel/Terrain_stones': torch.tensor(2.), 'Log/SuccessRate/Terrain_stones': .5})
+        class Writer:
+            def __init__(self): self.keys = []; self.closed = False
+            def add_scalar(self, key, value, step): self.keys.append(key)
+            def close(self): self.closed = True
+        runner = TeacherRunner.__new__(TeacherRunner)
+        runner.env = Environment(); runner.alg = algorithm(); runner.storage = runner.alg.storage
+        runner.cfg = dict(num_steps_per_env=2, save_interval=2000)
+        runner.current_learning_iteration = 0; runner.log_dir = None; runner.device = 'cpu'; runner.writer = Writer()
+        runner.learn(1)
+        self.assertEqual(runner.current_learning_iteration, 1)
+        self.assertIn('Log/TerrainLevel/Terrain_stones', runner.writer.keys)
+        self.assertIn('Log/SuccessRate/Terrain_stones', runner.writer.keys)
+        self.assertTrue(runner.writer.closed)

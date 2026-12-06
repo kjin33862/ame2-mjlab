@@ -12,8 +12,6 @@ Files copied or adapted:
 - PORT.md <- inventory and behavioral descriptions derived from the upstream
   source files identified with file:line references in that document.
 - LICENSES/rsl_rl-BSD-3-Clause.txt <- upstream rsl_rl/LICENSE (verbatim).
-No AME-2 implementation files or robot assets have been copied into the package
-at stage 1.
 - LICENSES/isaaclab-BSD-3-Clause.txt <- upstream
   licenses/dependencies/isaaclab-license.txt (verbatim).
 - docs/parity.md <- inherited Isaac helper behavior and AME-2 event semantics
@@ -22,35 +20,20 @@ at stage 1.
   compiler; docs/robot_manifest.json records the resulting nominal model metadata.
   No robot asset is copied.
 
-Planned implementation adaptations (NOT PRESENT YET):
-- tasks/g1/env_cfg.py, tasks/g1/rl_cfg.py <- ame2/ame2/tasks/ame2_env_cfg.py,
-  ame2/ame2/tasks/agents/rsl_rl_ppo_cfg.py, ame2/ame2/tasks/__init__.py.
-- mdp/{actions,commands,observations,rewards,terminations,curriculums,events,symmetry}.py
-  <- corresponding files in ame2/ame2/tasks/mdp/.
-- sensors/acceleration.py <- ame2/ame2/tasks/mdp/acceleration.py.
-- terrains/{config,generators}.py <- ame2/ame2/tasks/{terrains,custom_terrains}.py.
-- learning/{models,modules}.py <- rsl_rl/rsl_rl/models/AME2_models.py,
-  rsl_rl/rsl_rl/modules/ame2_modules.py (teacher portions only).
-- learning/{ppo,storage,runner}.py <- rsl_rl/rsl_rl/algorithms/ppo.py,
-  rsl_rl/rsl_rl/storage/rollout_storage.py,
-  rsl_rl/rsl_rl/runners/on_policy_runner.py (teacher portions only).
-- learning/muon.py, if enabled <- rsl_rl/rsl_rl/utils/muon.py.
-All target paths above are relative to src/ame2_mjlab/. Update this notice with
-actual mappings and preserved copyright headers as each adaptation lands.
-
 Some upstream files retain Isaac Lab BSD-3-Clause headers, copyright
 2022-2025 or 2022-2026 The Isaac Lab Project Developers; preserve their original
 headers and applicable license text when adapting implementation.
 The bundled RSL-RL license credits ETH Zurich and NVIDIA CORPORATION & AFFILIATES
 (2026); its full terms are retained in LICENSES/rsl_rl-BSD-3-Clause.txt.
 
-Read-only design reference: ~/ame_mjlab_sgs, mine/condamp-h-goal at
-aa8f1c8b6e421de6a094f26948d5ba1a6187586f; no implementation copied in this step.
-mjlab remains an external Apache-2.0 dependency; no mjlab robot assets are vendored.
+Historical inventory reference in PORT.md: ~/ame_mjlab_sgs at
+aa8f1c8b6e421de6a094f26948d5ba1a6187586f. No implementation from
+the ame_mjlab projects is copied or imported.
+mjlab remains an external Apache-2.0 dependency; no robot assets are vendored.
 
-Supplemental documentation reference (PORT.md only): Isaac Lab 2.3.2,
+Supplemental inherited-helper reference: Isaac Lab 2.3.2,
 isaac-sim/IsaacLab at a859a5f9d29c3afcfe05f77735e3aaf167c0894e.
-No Isaac Lab implementation is vendored by this skeleton.
+The actual inherited-helper adaptations are identified below.
 
 Stage 2 actual adaptations (targets relative to src/ame2_mjlab/):
 - terrains/generators.py <- A ame2/ame2/tasks/custom_terrains.py, geometry
@@ -119,3 +102,27 @@ Stage 6 actual adaptations (targets relative to src/ame2_mjlab/):
   updates/entropy/LR state and RNG preservation. No distributed, RND, AMP,
   distillation or Muon implementation is included.
 Original ETH Zurich/NVIDIA BSD headers are preserved on these adaptations.
+
+Stage 7 actual adaptations (targets relative to src/ame2_mjlab/):
+- tasks/g1/env_cfg.py and rl_cfg.py <- A ame2/ame2/tasks/ame2_env_cfg.py,
+  tasks/agents/rsl_rl_ppo_cfg.py and task registration: active teacher assembly,
+  source play settings, and explicit source/lab resource profiles.
+- tasks/g1/environment.py <- mjlab src/mjlab/envs/manager_based_rl_env.py
+  initialization, retaining its inherited step/reset lifecycle with local state,
+  source reward-vector capture and validation guards.
+- terrains/entity.py <- mjlab Scene/TerrainEntity import and initialization APIs,
+  I terrain placement/rollover semantics and A source geometry configuration.
+- sensors/contacts.py <- mjlab src/mjlab/sensor/contact_sensor.py timer/history
+  lifecycle, with source force-based contact detection.
+- sensors/contact_bank.py uses the pinned external mujoco-warp contact-force
+  decoder API for all-body and pair-filtered physical forces, including static
+  triangle surfaces. No installed dependency source is patched.
+- terrains/collision.py is local source-mesh collision conversion: proven convex
+  pieces or exact static surface triangles, with no convex-hull fallback.
+- cli.py and scripts/{train,play,check_backend}.py are local integration wrappers.
+
+mjlab upstream: https://github.com/mujocolab/mjlab
+Revision: 898a700514f8d3c92146ec158190e6f2e4d8c11a
+Copyright 2025, The mjlab Developers. Apache-2.0 terms are retained in
+LICENSES/mjlab-Apache-2.0.txt. Nominal G1 assets, gains, scale and default pose
+are selected from the external dependency and are not vendored here.

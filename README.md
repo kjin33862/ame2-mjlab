@@ -1,19 +1,46 @@
 # AME-2 on mjlab
 
-Porting the AME-2 `Ame2-G1` goal-reaching teacher to
-mjlab's 29-joint G1. No AMP or motion data.
+Teacher-only port of `Ame2-G1`: mjlab's nominal 29-joint G1, AME-2 map encoder,
+16-expert/23-output critic, local PPO, Adam and fp32. No AMP, motion data or
+student pipeline. [PORT.md](PORT.md) is the contract; stage evidence is in
+[PROGRESS.md](PROGRESS.md).
 
-The verified inventory, robot differences, implementation files, and unresolved
-parity questions are in [PORT.md](PORT.md). Repository rules are in
-[AGENTS.md](AGENTS.md). This step contains no environment or training implementation;
-no tasks or training entry points are registered yet.
+| Profile | Environments | Iterations |
+| --- | ---: | ---: |
+| source | 4096 | 5000 |
+| lab | **1024 provisional** | 10000 |
 
-mjlab is pinned to `898a700514f8d3c92146ec158190e6f2e4d8c11a`, matching
-`~/ame_mjlab_sgs`'s `mine/condamp-h-goal` lock. Dependency versions are frozen in `uv.lock`; install only into this repository’s
-`.venv` with `uv sync --frozen`. MuJoCo remains pinned to `3.11.0`.
-Stage evidence is recorded in [PROGRESS.md](PROGRESS.md); inherited API details
-are in [docs/parity.md](docs/parity.md).
+The profiles otherwise match. Both retain the 10×60 source terrain board.
+Lab's environment count requires measurement on the RTX 2080 Ti (11 GB).
+No training or GPU memory sweep has been run here.
 
-Training will run later on the lab RTX 2080 Ti (11 GB). No long laptop training.
+Install only into this repository's `.venv` with `uv sync --frozen`.
+MuJoCo stays at 3.11.0; mjlab and mujoco-warp use the Git pins in PORT.md.
+Warp 1.12.0 and mjviser 0.0.14 avoid verified compatibility problems with newer
+transitive versions; details are in [docs/parity.md](docs/parity.md).
 
-GPL-3.0-only. AME-2 attribution and third-party notices: [NOTICE](NOTICE).
+```bash
+.venv/bin/ame2-train --profile lab --print-config
+OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/ame2-mpl .venv/bin/ame2-train --profile lab --smoke --device cpu
+OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/ame2-mpl .venv/bin/python -m unittest discover -s tests -v
+```
+
+The bounded smoke uses one explicitly labelled climb-up tile and three policy
+steps, with model inference and zero training updates. It does not measure the
+full board. `scripts/train.py` and `scripts/play.py` expose the same entry points.
+Use these local wrappers: mjlab's stock training CLI hardcodes its environment
+class and cannot construct this custom terrain/environment adapter.
+
+The mjlab registry exposes `Ame2-G1` and `Ame2-G1-Lab`, with source play configs.
+Headless `ame2-play --checkpoint <path>` uses the source 50-env, 2×2 stones/.93
+play preset. It deliberately retains source custom map noise despite disabled
+proprioception corruption; this is not a fully clean evaluation mode. Optional
+`--export outputs/teacher.pt` exports TorchScript and joint/body metadata. Source
+23-joint checkpoints are incompatible; ONNX export is unsupported upstream.
+
+Read [docs/validation.md](docs/validation.md) for evidence and limits, and
+[docs/lab_run.md](docs/lab_run.md) for stage 8 requirements. Training belongs on
+the lab GPU after its memory probe, not on this laptop.
+
+GPL-3.0-only. Attribution and third-party licenses: [NOTICE](NOTICE),
+[LICENSES](LICENSES). Repository rules: [AGENTS.md](AGENTS.md).

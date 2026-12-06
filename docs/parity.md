@@ -91,9 +91,11 @@ parent contribution; wrists enter all-joint/body terms but not upper shaping.
 MuJoCo uses the sampled dynamic coefficient for its single sliding friction.
 The 64 source static/dynamic/restitution buckets are retained in runtime
 metadata. Terrain friction is 1; mjlab feet retain priority 1 and condim 3,
-so foot friction wins against priority-0 terrain. Other robot contacts retain
-mjlab condim 1 (no tangential friction); at equal priority MuJoCo's default
-friction mixing takes the elementwise maximum. Separate PhysX static/dynamic
+so foot friction wins against priority-0 terrain. Non-foot robot geoms retain
+mjlab condim 1; non-foot/non-foot self contacts therefore have no tangential
+friction. Terrain geoms and static triangles have condim 3; equal-priority
+contacts select the larger condim. Equal-priority friction mixing takes the
+elementwise maximum. Separate PhysX static/dynamic
 and multiply combination cannot be reproduced. Restitution remains zero in
 source sampling; MuJoCo's default damped soft contact replaces that model.
 No extra pushes, collider-offset event, assistance, or goal-distance schedule
@@ -104,3 +106,51 @@ terrain curriculum reads and clones the ending command/time before command
 resampling and episode counter reset. Promotion used the ending goal even when
 the subsequent command reset replaced it with a distant target. Actual scene
 and reward-buffer wiring are checked again during task assembly.
+
+## Final assembly compatibility
+
+The first resolution selected Warp 1.20.0. A one-sphere CPU backend step failed
+at code generation in `_frame_axis` (uninitialized `xmat` in the unknown-frame
+branch). The backend's declared baseline Warp 1.12.0 completes that smoke, so
+Warp is explicitly pinned to 1.12.0. Both simulator Git pins and MuJoCo 3.11.0
+remain unchanged. No installed package source was patched.
+
+Closed nonconvex terrain components use an interior-kernel proof and
+volume-checked tetrahedra. A linear program finds a kernel point when the mean
+vertex position is outside that kernel. Disconnected boxes remain separate.
+If the proof fails, import raises; there is no convex-hull fallback.
+
+Open heightfield surfaces retain their original nondegenerate triangles as
+rigid, fixed-vertex, radius-zero MuJoCo triangle flexes. This preserves vertical
+faces and quantization without adding a solid base beneath an open surface.
+Display/ray meshes retain the original faces; only zero-area collision elements
+are excluded. These are static collision surfaces, with no terrain DoFs or
+elastic task dynamics. Native CPU contact checks cover steep vertical faces and
+verify empty space below a flat source surface. Closed perturbed tops are checked
+using native collider distances as well as mesh rays and volume equality.
+
+The backend's native contact matcher indexes both geom IDs, while triangle
+contacts use a negative terrain geom ID. The local ContactBank uses the pinned
+contact-force decoder, explicitly maps the triangle side to the static world,
+and accumulates physical forces on each named robot body and each filtered pair.
+The force direction/units are checked against native CPU MuJoCo. History and
+force-based air/contact timers still update every physics substep.
+
+Native sensor evaluation is disabled: the teacher reads body/joint state
+directly and uses the local force/FD/ray adapters. The G1 asset's five unused
+IMU/angular-momentum diagnostic sensor definitions remain in the model; the
+adapter rejects unexpected native sensors. This avoids the backend's negative
+geom-ID contact-sensor path without modifying the installed backend.
+
+The backend also attempts elasticity-array access for rigid static triangles.
+Spring evaluation is disabled, with runtime assertions that the pinned G1 has
+zero passive joint stiffness, no tendons, and only rigid terrain flexes. This
+skips a zero contribution; actuator position gains, damping, armature, effort
+limits and actuation remain the nominal mjlab model plus source randomization.
+Passive damping is retained. CPU reset/step checks cover both closed climb-up
+geometry and open rough heightfields with these adapters.
+
+Contact capacity is 256 per environment, constraints 2048, and sensor-match
+metadata 512. Runtime capacity checks reject overflow. These are MuJoCo resource
+settings, not equivalents of PhysX's patch/stack controls, and need lab validation.
+The full 600-tile model and GPU buffers have not been profiled on this laptop.

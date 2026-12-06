@@ -14,7 +14,16 @@ dependencies = [
   "tensordict==0.14.3",
   # Newer mjviser installs an overlapping mujoco-core 4.x distribution.
   "mjviser==0.0.14",
+  # Use the pinned backend’s declared compiler baseline, not a later Warp.
+  "warp-lang==1.12.0",
 ]
+
+[project.scripts]
+ame2-train = "ame2_mjlab.cli:train"
+ame2-play = "ame2_mjlab.cli:play"
+
+[project.entry-points."mjlab.tasks"]
+ame2_mjlab = "ame2_mjlab.tasks"
 
 [build-system]
 requires = ["uv_build>=0.8.19,<0.9.0"]

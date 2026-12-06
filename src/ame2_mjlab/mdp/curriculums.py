@@ -48,9 +48,10 @@ def terrain_curriculum(env, env_ids):
     goal = env.command_manager.get_command('base_pose').clone()
     time_left = (env.max_episode_length-env.episode_length_buf).clone()*env.step_dt
     env.ame2_ending_episode = dict(ids=env_ids.clone(), goal=goal[env_ids].clone(), time_left=time_left[env_ids].clone())
-    env.ame2_ladder.ending_episode(env_ids, goal, time_left, terrain.terrain_levels)
+    env.ame2_ladder.ending_episode(env_ids, goal, time_left, terrain.terrain_levels, terrain.terrain_origins.shape[0])
     terrain.env_origins[env_ids] = terrain.terrain_origins[terrain.terrain_levels[env_ids], terrain.terrain_types[env_ids]]
     env.extras['log'].update(env.ame2_ladder.family_metrics(terrain.terrain_levels, terrain.terrain_types, terrain.column_names))
-    env.ame2_schedule = schedule(env.common_step_counter)
-    env.command_manager.get_term('base_pose').cone_degrees = env.ame2_schedule['cone_degrees']
+    if getattr(env.cfg, 'ame2_schedules', True):
+        env.ame2_schedule = schedule(env.common_step_counter)
+        env.command_manager.get_term('base_pose').cone_degrees = env.ame2_schedule['cone_degrees']
     return terrain.terrain_levels.float().mean()
