@@ -7,12 +7,20 @@ https://github.com/leggedrobotics/ame2_minimal
 Revision: 34b6fe9eae6ff2c599ca6ecffa24c76e9bce8148 (34b6fe9)
 Upstream repository license: GPL-3.0.
 
-Files copied or adapted in this skeleton:
+Files copied or adapted:
 - LICENSE <- upstream LICENSE (verbatim GPL version 3 license text).
 - PORT.md <- inventory and behavioral descriptions derived from the upstream
   source files identified with file:line references in that document.
 - LICENSES/rsl_rl-BSD-3-Clause.txt <- upstream rsl_rl/LICENSE (verbatim).
-No AME-2 implementation files or robot assets have been copied into the package.
+No AME-2 implementation files or robot assets have been copied into the package
+at stage 1.
+- LICENSES/isaaclab-BSD-3-Clause.txt <- upstream
+  licenses/dependencies/isaaclab-license.txt (verbatim).
+- docs/parity.md <- inherited Isaac helper behavior and AME-2 event semantics
+  verified against the committed source revisions recorded in PORT.md.
+- scripts/robot_manifest.py invokes the external mjlab G1 factory and Entity
+  compiler; docs/robot_manifest.json records the resulting nominal model metadata.
+  No robot asset is copied.
 
 Planned implementation adaptations (NOT PRESENT YET):
 - tasks/g1/env_cfg.py, tasks/g1/rl_cfg.py <- ame2/ame2/tasks/ame2_env_cfg.py,
