@@ -407,3 +407,58 @@ With the current 10.35 GB peak, neither part fits 11 GB, so option B is not usab
 stopped at iteration 2 by one stones tunnelling step (5.3 cm deep). The same iteration had a
 stones spike episode with a −634,876 joint-limit step. Overflow: 0. The remaining
 mechanism is the stones-hfield side wall; see the launch report for options.
+
+### Option B adopted: exact stone boxes at 1024 envs (supersedes the rejection above)
+
+**Height scan on one shared static terrain BVH (closer to the source).** Isaac Lab's
+RayCaster in the source casts every env's rays against a single static terrain mesh. mjlab's
+RayCastSensor instead builds a MuJoCo-Warp render context with one BVH per world, copying every
+geom's size and pose for each of the 1024 worlds. `ame2_mjlab.sensors.shared_rays` builds a
+render context for **one** world, containing only the scan's geom group (0, all static
+terrain; checked at build). Each step, all envs' prepared rays (same grid, yaw alignment
+and drift) are cast as a single batch in that world, with MuJoCo-Warp's own `rays` kernel,
+geom-group filter and per-ray body exclusion. The sensor's postprocessing (misses, hit
+positions) and the source's invalid-ray rules are unchanged. The env runs the cast in the
+sim's sense step, at the same point as the backend's sensor context.
+- `scripts/check_shared_scan.py`, same rays: 7.49M rays (64 envs × 150 steps × 2 scanners,
+  hfield stones, GPU) and 1.25M rays (box stones, CPU). Distances, geom ids and normals are
+  **bitwise equal**, and misses are identical.
+- End to end (CPU, deterministic; reference env vs shared-BVH env, same seed and actions,
+  100 steps): qpos, hit heights, valid masks and final scan heights are **bitwise equal**,
+  for hfield and box stones.
+- VRAM: the scan's render context drops from ≈0.69 GB (hfield board) or ≈5.5 GB (exact
+  stones) to a few MB.
+
+**Stones as exact boxes** (`--stones box`, now the lab launch default):
+- every source stone is a box spanning its top face. Tops are exact, and the sides are
+  vertical where the source shears them by 5–15 cm over 1–2.5 m, so ≤ 2 cm in the top 0.3 m;
+- there is no pit floor: gaps are open void, as in the source;
+- the pair table comes from `ame2_mjlab.static_pairs` (bitwise-equal contacts, above);
+- option A's thick cap bases remain on the climb walls and the stones-tile platform.
+
+**PPO micro-batches 4 → 16** (memory only). The update's exact gradient accumulation is
+tested equal to the unchunked minibatch update at 3 and 16 chunks, with and without
+value-loss renorm (`tests/test_ppo.py`).
+
+**Diagnostics on the CPU:** the tunnelling surface maps and lookups (≈0.25 GB) moved
+off the GPU; outputs are unchanged.
+
+**Memory and speed at 1024 envs, full 10×60 board, 67,656 geoms**
+(`scripts/memory_breakdown.py` and the trainer probe):
+
+| Item | MiB |
+|---|---|
+| per-world geom orientations `geom_xmat` (1024 × 67,656) | 2,379 |
+| per-world friction `geom_friction` (expanded for the robot-geom friction randomization; covers all geoms) | 793 |
+| per-world geom positions `geom_xpos` | 793 |
+| pair tables (filtered 2.23M pairs, unfiltered 4.6M) | 104 |
+| rest of the model/data, CUDA context | ≈1,700 |
+| **after env build** | **5,838** |
+| after the first steps (solver/collision buffers, CUDA graphs) | 8,366 |
+| + models, optimizer, rollout storage | 8,566 |
+| PPO update, torch peak reserved (4 / 8 / 16 micro-batches) | 3,812 / 2,312 / 1,916 |
+| **peak process VRAM, trainer with diagnostics, 16 micro-batches** | **10,310** |
+
+- Speed: **26.0 s/iteration** at steady state, against 16.3 with hfield stones. The NXN
+  broadphase tests 2.23M robot-terrain pairs per world instead of ≈0.3M.
+- 10,000 iterations project to ≈72.2 h. The env count stays 1024.
