@@ -1,0 +1,54 @@
+"""Parallel tile generation and collision planning with a fixed output order.
+
+Each tile is generated from its own seed in tile_plan (unchanged), so tiles are
+independent. Workers return plain arrays; the parent applies them to the MjSpec
+in tile_plan order, so the spec matches the serial build. Workers are spawned
+(not forked), lowered to nice 10 and single-threaded.
+
+AME2_TERRAIN_WORKERS selects the worker count; 0 or 1 builds serially.
+"""
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
+import os
+
+from .allocation import generate_tile, tile_plan
+from .collision import plan_tile
+
+
+def _init_worker(kernel_cache_dir):
+    os.nice(10)
+    for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
+        os.environ[key] = '1'
+    import torch
+    torch.set_num_threads(1)
+    if kernel_cache_dir:
+        import warp as wp
+        wp.config.kernel_cache_dir = kernel_cache_dir
+
+
+def _build(args):
+    cfg, (row, column, family, difficulty, seed) = args
+    tile = generate_tile(cfg, family, difficulty, seed, row, column)
+    return row, column, tile.origin, tile.target_patches, plan_tile(tile)
+
+
+def default_workers():
+    value = os.environ.get('AME2_TERRAIN_WORKERS')
+    if value is not None:
+        return int(value)
+    return max(1, min(16, (os.cpu_count() or 1)-2))
+
+
+def board_plans(cfg, workers=None):
+    """Yield (row, column, origin, target_patches, collision_plan) in tile_plan order."""
+    workers = default_workers() if workers is None else workers
+    jobs = [(cfg, entry) for entry in tile_plan(cfg)]
+    if workers <= 1 or len(jobs) <= 1:
+        yield from map(_build, jobs)
+        return
+    import warp as wp
+    context = multiprocessing.get_context('spawn')
+    with ProcessPoolExecutor(min(workers, len(jobs)), mp_context=context, initializer=_init_worker,
+                             initargs=(wp.config.kernel_cache_dir,)) as pool:
+        # map preserves submission order regardless of completion order.
+        yield from pool.map(_build, jobs, chunksize=1)

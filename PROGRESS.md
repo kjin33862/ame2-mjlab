@@ -154,3 +154,35 @@
   fit are unmeasured. Stage 8 needs the lab 2080 Ti, a bounded full-board probe
   harness including T=24 rollout and PPO backward allocation, then a measured
   env-count decision before launch. See docs/validation.md and docs/lab_run.md.
+
+## Stage 8 — GPU validation (partial; blocked on terrain import)
+
+- Lab machine: RTX 2080 Ti 11 GB, driver 580.95.05, torch 2.9.1+cu128, warp 1.12.0,
+  mujoco 3.11.0, mujoco-warp 3.8.0.2, mjlab 1.4.0 (`uv sync --frozen`, repo .venv only).
+- CPU suite: 48 run, 46 passed, 2 skipped (both need ~/IsaacLab, absent on the lab
+  machine; skips are not passes). One-tile GPU smoke (`--smoke`, climb_up .55) passed.
+- The full 10x60 board cannot be built or run with the stage-7 importer:
+  - three climb_up tiles fail the kernel-point proof (row, col, difficulty, seed):
+    (8, 20, .823, 1452716429), (9, 22, .978, 2549844792), (8, 23, .880, 2223531162);
+  - all 30 stair_up tiles fail MuJoCo compilation: the centre platform is a
+    zero-thickness box (`tot_height - num_steps*step_height = 0`), whose mesh hull
+    MuJoCo rejects (`coplanar vertices`);
+  - about 612k named collision pieces make MjSpec assembly quadratic (about 10+ hours);
+  - triangle flexes (2.58M triangles) crash the pinned backend's BVH rays
+    (`_ray_bvh` per-world stride excludes flex entries: CUDA error 700), have no
+    broadphase, and cost about 267 B per triangle per env. Details and measurements:
+    ~/ref/ame2_stage8_report.md. A native rebuild of the terrain is under review.
+- Added an ordered parallel tile build (`terrains/parallel.py`): tiles are generated
+  and their collision import planned in spawned, nice-10, single-threaded workers;
+  the parent applies plans to the MjSpec in tile_plan order. AME2_TERRAIN_WORKERS
+  selects the count (0/1 = serial). Per-tile seeds and generator code are unchanged.
+- Identity evidence (`scripts/tile_identity.py`): the previous commit's serial code
+  (one process, plan order) and the parallel path (plans pickled across processes)
+  were digested per tile: spec contents (mesh vertices/faces, geom attributes, flex
+  data), compiled model arrays and names, spawn origin and target patches. All 600
+  records are identical: 567 compile, 30 stair_up raise the same compile error in both
+  (spec digests still identical), and the three climb_up tiles above raise the same
+  importer error in both. Building every tile took 1276 s serially vs 102 s in parallel.
+- Added `scripts/lab_probe.py` (bounded terrain/learning probes with peak process VRAM,
+  timings and GPU checks). It requires a buildable board and has not yet run on GPU.
+- CPU suite after the refactor: 48 run, 46 passed, 2 skipped. No training ran.

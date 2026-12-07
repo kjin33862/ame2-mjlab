@@ -62,25 +62,55 @@ def add_mesh_geom(spec, body, mesh, name, *, collision=True, ray_visible=True):
                          condim=3, friction=(1., .005, .0001), rgba=(.35, .4, .35, 1.))
 
 
-def import_tile(spec, body, tile):
+class _Mesh:
+    """Picklable vertices/faces/bounds: exactly the fields add_mesh_geom reads."""
+
+    def __init__(self, mesh):
+        self.vertices = np.asarray(mesh.vertices)
+        self.faces = np.asarray(mesh.faces)
+        self.bounds = np.asarray(mesh.bounds)
+
+
+def plan_tile(tile):
+    """Compute one tile's collision import as plain arrays, in spec order.
+
+    This is the expensive part (splitting, convexity tests and the volume
+    checked tetrahedralization), so it may run in a worker process. The plan is
+    applied to the MjSpec by apply_tile_plan in tile order.
+    """
+    plan = []
     for i, mesh in enumerate(tile.meshes):
         name = f'terrain_{tile.row}_{tile.column}_{i}'
         components = list(mesh.split(only_watertight=False))
         if not mesh.is_watertight:
             # Keep every nondegenerate source triangle, including vertical faces.
             # Fixed vertex bodies make this a rigid static surface, not a deformable task.
-            add_mesh_geom(spec, body, mesh, name+'_surface', collision=False)
+            plan.append(('mesh', _Mesh(mesh), name+'_surface', dict(collision=False)))
             faces = mesh.faces[mesh.area_faces > 1e-14]
-            spec.add_flex(name=name+'_triangles', dim=2, radius=0.,
-                vert=mesh.vertices.ravel().tolist(), vertbody=[body.name]*len(mesh.vertices),
-                elem=faces.ravel().tolist(), contype=1, conaffinity=1, condim=3,
-                friction=(1., .005, .0001), priority=0, group=4,
-                selfcollide=mujoco.mjtFlexSelf.mjFLEXSELF_NONE)
+            plan.append(('flex', (np.asarray(mesh.vertices), np.asarray(faces)), name+'_triangles', {}))
         elif all(c.is_convex for c in components):
             # Keep every disconnected source box as its own collision piece.
             for j, component in enumerate(components):
-                add_mesh_geom(spec, body, component, name+f'_{j}')
+                plan.append(('mesh', _Mesh(component), name+f'_{j}', {}))
         else:
-            add_mesh_geom(spec, body, mesh, name+'_surface', collision=False)
+            plan.append(('mesh', _Mesh(mesh), name+'_surface', dict(collision=False)))
             for j, piece in enumerate(collision_pieces(mesh)):
-                add_mesh_geom(spec, body, piece, name+f'_piece_{j}', ray_visible=False)
+                plan.append(('mesh', _Mesh(piece), name+f'_piece_{j}', dict(ray_visible=False)))
+    return plan
+
+
+def apply_tile_plan(spec, body, plan):
+    for kind, data, name, kwargs in plan:
+        if kind == 'mesh':
+            add_mesh_geom(spec, body, data, name, **kwargs)
+            continue
+        vertices, faces = data
+        spec.add_flex(name=name, dim=2, radius=0.,
+            vert=vertices.ravel().tolist(), vertbody=[body.name]*len(vertices),
+            elem=faces.ravel().tolist(), contype=1, conaffinity=1, condim=3,
+            friction=(1., .005, .0001), priority=0, group=4,
+            selfcollide=mujoco.mjtFlexSelf.mjFLEXSELF_NONE)
+
+
+def import_tile(spec, body, tile):
+    apply_tile_plan(spec, body, plan_tile(tile))

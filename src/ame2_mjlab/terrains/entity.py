@@ -6,8 +6,9 @@ import numpy as np
 import torch
 from mjlab.terrains.terrain_entity import TerrainEntity, TerrainEntityCfg
 from mjlab.scene.scene import Scene
-from .allocation import column_families, environment_columns, generate_board
-from .collision import import_tile, add_mesh_geom
+from .allocation import column_families, environment_columns
+from .collision import apply_tile_plan, add_mesh_geom
+from .parallel import board_plans
 from .geometry import make_border
 
 
@@ -34,12 +35,13 @@ class SourceTerrain(TerrainEntity):
         self.column_names = column_families(cfg)
         origins = np.zeros((cfg.num_rows, cfg.num_cols, 3))
         patches = np.zeros((cfg.num_rows, cfg.num_cols, 30, 3))
-        for tile in generate_board(cfg):
-            if tile.target_patches.shape != (30, 3) or not np.isfinite(tile.target_patches).all():
+        # Tiles are built in parallel workers and applied in serial tile order.
+        for row, column, origin, target_patches, plan in board_plans(cfg):
+            if target_patches.shape != (30, 3) or not np.isfinite(target_patches).all():
                 raise RuntimeError('Every active tile must supply 30 finite target patches')
-            import_tile(self._spec, body, tile)
-            origins[tile.row, tile.column] = tile.origin
-            patches[tile.row, tile.column] = tile.target_patches
+            apply_tile_plan(self._spec, body, plan)
+            origins[row, column] = origin
+            patches[row, column] = target_patches
         for i, mesh in enumerate(make_border(
             (cfg.num_rows*12+2*cfg.border_width, cfg.num_cols*12+2*cfg.border_width),
             (cfg.num_rows*12, cfg.num_cols*12), 1., (0., 0., -.5))):
