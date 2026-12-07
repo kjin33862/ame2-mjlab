@@ -1,11 +1,12 @@
 # Copyright (c) 2021-2026, ETH Zurich and NVIDIA CORPORATION
 # All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Local AME-2 teacher PPO: Adam, fp32, per-term values, critic-only reflection."""
+"""Local AME-2 teacher PPO: Muon, fp32, per-term values, critic-only reflection."""
 from dataclasses import dataclass
 from itertools import chain
 import torch
 from tensordict import TensorDict
+from .muon import Muon
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,7 @@ class PPOCfg:
     ent_coef_decay: float = .9999
     min_ent_coef: float = .001
     renorm_max_value_loss: float = 100.
-    optimizer: str = 'Adam'
+    optimizer: str = 'Muon'
     precision: str = 'fp32'
 
 
@@ -52,15 +53,16 @@ def clipped_value_loss(values, old_values, returns, clip=.2, renorm=100.):
 
 class PPO:
     def __init__(self, actor, critic, storage, reflection, cfg=PPOCfg()):
-        if cfg.optimizer != 'Adam' or cfg.precision != 'fp32':
-            raise ValueError('This baseline requires Adam and fp32')
+        if cfg.optimizer not in ('Muon', 'Adam') or cfg.precision != 'fp32':
+            raise ValueError('Expected Muon or Adam, with fp32 precision')
         self.actor, self.critic, self.storage = actor, critic, storage
         self.reflection, self.cfg = reflection, cfg
         self.learning_rate = cfg.learning_rate
         self.minibatch_log = []
         self.entropy_coef = cfg.entropy_coef
         self.completed_updates = 0
-        self.optimizer = torch.optim.Adam(chain(actor.parameters(), critic.parameters()), lr=self.learning_rate)
+        optimizer_cls = Muon if cfg.optimizer == 'Muon' else torch.optim.Adam
+        self.optimizer = optimizer_cls(chain(actor.parameters(), critic.parameters()), lr=self.learning_rate)
         self.pending = None
         # Runtime memory option, not a PPO setting: each minibatch's gradient is accumulated
         # over this many chunks. The gradient equals the unchunked one (up to fp32 summation
@@ -141,7 +143,7 @@ class PPO:
         """Same loss/gradient as one minibatch step, accumulated over self.micro_batches chunks."""
         cfg = self.cfg
         n = len(batch.actions)
-        chunks = torch.arange(n, device=batch.actions.device).tensor_split(self.micro_batches)
+        chunks = torch.arange(n, device=batch.actions.device).tensor_split(min(n, self.micro_batches))
         # Pass 1 (no grad): minibatch-wide KL for the adaptive LR and the value loss for renorm.
         with torch.no_grad():
             kl_sum, value_sum, value_count = 0., 0., 0
@@ -158,6 +160,8 @@ class PPO:
             self.minibatch_log.append((kl, self.learning_rate))
             full_value = value_sum/value_count
             scale = cfg.renorm_max_value_loss/full_value if full_value > cfg.renorm_max_value_loss else 1.
+        # Match the source's one unused full-minibatch Normal sample, including RNG advancement.
+        torch.normal(torch.zeros_like(batch.actions), torch.ones_like(batch.actions))
         # Pass 2: accumulate each chunk's share of the minibatch-mean loss.
         self.optimizer.zero_grad()
         surrogate_sum = entropy_sum = 0.
@@ -187,14 +191,14 @@ class PPO:
     def state_dict(self):
         return dict(actor=self.actor.state_dict(), critic=self.critic.state_dict(), optimizer=self.optimizer.state_dict(),
                     learning_rate=self.learning_rate, entropy_coef=self.entropy_coef,
-                    completed_updates=self.completed_updates, optimizer_name='Adam', precision='fp32')
+                    completed_updates=self.completed_updates, optimizer_name=self.cfg.optimizer, precision='fp32')
 
     def load_state_dict(self, state):
-        if state['optimizer_name'] != 'Adam' or state['precision'] != 'fp32':
+        if state['optimizer_name'] != self.cfg.optimizer or state['precision'] != 'fp32':
             raise ValueError('Optimizer/precision checkpoint mismatch')
         self.actor.load_state_dict(state['actor'])
         self.critic.load_state_dict(state['critic'])
         self.optimizer.load_state_dict(state['optimizer'])
-        self.learning_rate = state['learning_rate']
-        self.entropy_coef = state['entropy_coef']
+        # Source PPO.load restores optimizer tensors/groups, but does not restore
+        # the adaptive scheduler scalar or entropy coefficient. Preserve that behavior.
         self.completed_updates = state['completed_updates']

@@ -1,3 +1,16 @@
+# Current Muon handoff
+
+Muon is now the default: all ndim>=2 parameters use Muon; vectors use AdamW.
+Both groups start at 1e-3 and follow the same adaptive-KL LR. All math is fp32.
+See parity.md for settings, initialization evidence and the strict audit.
+
+No GPU work was performed for this change. All measurements below are historical
+Adam measurements and do not establish Muon memory, speed or training quality.
+The active lab GPU is occupied; do not launch or probe it for this task.
+The source 5000-update horizon and 2000-update checkpoint cadence are restored.
+The old 10000/20000-update launches are superseded experiments, even at equal
+sample counts. An Adam checkpoint cannot resume into Muon; use a fresh run.
+
 # Stage 8 handoff — not executed here
 
 Stage 8 requires the RTX 2080 Ti (11 GB), a compatible driver for the locked CUDA
@@ -43,11 +56,12 @@ After validation and the memory decision, the intended lab launch is:
 .venv/bin/ame2-train --profile lab --device cuda:0 --log-dir logs/ame2/lab_baseline
 ```
 
-The supplied lab profile requests 10000 updates; source requests 5000. All other
-settings match: seed 42, 24 steps, five epochs/four minibatches, Adam/fp32 and
-save interval 2000 (source); the lab profile saves every 500 updates. The runner logs locally to TensorBoard and saves ordered
-reward/joint/body/source metadata, optimizer, completed updates, entropy, LR and
-RNG. Resume restores learning state, not exact simulator trajectories. A resumed
+Both profiles now request the source 5000 updates and save every 2000.
+Settings match: seed 42, 24 steps, five epochs/four minibatches and hybrid
+Muon/AdamW in fp32. Adam is an explicit non-default experiment. The runner logs locally to TensorBoard and saves ordered
+reward/joint/body/source metadata, optimizer, completed updates and diagnostic
+entropy/LR scalars. Resume matches source: optimizer state restores, scheduler
+LR/entropy scalars stay at constructor defaults, and RNG is untouched. A resumed
 `learn` call adds the configured update count, matching the source runner API.
 
 No memory probe or launch was performed during stages 1–7 on this laptop.

@@ -87,7 +87,7 @@ def train():
     p.add_argument('--num-envs', type=int, default=None,
                    help='resource override of the profile env count (docs/parity.md)')
     p.add_argument('--max-iterations', type=int, default=None,
-                   help='resource override of the profile iteration count (keep envs x iterations)')
+                   help='explicit training-horizon experiment; differs from the faithful 5000-update baseline')
     p.add_argument('--stones', choices=('hfield', 'box', 'mesh'), default='hfield',
                    help='stones terrain representation (simulator adaptation; see docs/parity.md)')
     args = p.parse_args()

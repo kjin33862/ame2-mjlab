@@ -6,7 +6,7 @@ Supplemental Isaac Lab 2.3.2: `a859a5f9d29c3afcfe05f77735e3aaf167c0894e`.
 No reference working tree is modified. No earlier ame_mjlab implementation is used.
 
 `uv.lock` records every resolved dependency and Git source. The only installation
-location is this repository's `.venv`. MuJoCo stays exactly 3.11.0. Adam and fp32
+location is this repository's `.venv`. MuJoCo stays exactly 3.11.0. Hybrid Muon/AdamW and fp32
 are the selected optimizer and precision. No empirical normalization is enabled.
 
 ## Inherited behavior verified from committed Isaac sources
@@ -289,14 +289,14 @@ Only the way each minibatch's gradient is computed changes:
 - the minibatch-wide KL (adaptive LR) and value loss (renorm factor) are computed first, in
   no-grad chunks;
 - each chunk then back-propagates its share of the minibatch-mean loss;
-- clipping and the Adam step act on the accumulated gradient.
+- clipping and the optimizer step act on the accumulated gradient.
 
 `tests/test_ppo.py::MicroBatchEquivalenceTest` checks that the accumulated gradient equals
 the unchunked one to within 1e-4 of each tensor's scale (fp32 summation order), with and
 without renorm, and that the learning rate and losses match.
 
-The chunked path builds the action distribution without drawing the unused sample that
-the unchunked path draws. The CUDA RNG stream therefore differs; the gradients do not.
+The chunked path consumes one unused full-minibatch Normal sample, as the source
+unchunked path does. CPU tests check the resulting RNG state as well as gradients.
 
 ### Physics fix: geom–hfield contact cap (MuJoCo-Warp `MJ_MAXCONPAIR` 50 → 384)
 
@@ -481,3 +481,118 @@ settings; nothing else changes.
 - Measured (screen `lab_screen_B512_20261207_053100`): **12.4 s/iteration**, peak process
   VRAM **7.27 GB**. 20,000 iterations project to ≈69 h.
 - PPO micro-batches: 4 (exact; not needed for memory at 512 envs).
+
+## Source optimizer contract (34b6fe9)
+
+This section supersedes earlier Adam baseline decisions. Read-only evidence:
+C `ame2/ame2/tasks/agents/rsl_rl_ppo_cfg.py:84-89,148-186`,
+P `rsl_rl/rsl_rl/algorithms/ppo.py:128-131,341-346,384-412`, and
+`rsl_rl/rsl_rl/utils/muon.py` at the pinned AME-2 commit.
+P passes `chain(actor.parameters(), critic.parameters())` and only `lr=1e-3`
+to the resolved optimizer. The hybrid optimizer splits this deterministic list:
+
+| Group | Parameters | Initial LR | Other settings |
+| --- | --- | --- | --- |
+| Muon, first | Every ndim >= 2 tensor in actor and critic: all Linear weights (including actor output, router and all experts), Conv2d kernels, attention in/out projections | 0.001 | momentum .95; Nesterov true; decoupled weight decay 0; 5 Newton-Schulz steps; no Adam betas/eps apply |
+| AdamW, second | Every ndim < 2 tensor: all biases, attention biases, actor log_std; any scalar/vector gains if present | 0.001 | betas (.9,.999); eps 1e-8; decoupled weight decay 0; no momentum/Nesterov or Newton-Schulz apply |
+| Explicit non-default Adam experiment | All parameters in one group | 0.001 | torch Adam defaults: betas (.9,.999), eps 1e-8, weight decay 0, amsgrad false; no momentum/Nesterov |
+
+Muon flattens convolution gradients to `(out_channels,-1)`, starts its momentum
+buffer at zero and computes `buf.lerp_(grad, 1-.95)`, then
+`grad.lerp(buf,.95)` for Nesterov. Newton-Schulz transposes tall matrices,
+normalizes by Frobenius norm clamped to 1e-7, and applies five quintic iterations
+with coefficients (3.4445,-4.7750,2.0315), retaining source `addmm` ordering.
+The final update multiplier is `0.2 * lr * sqrt(max(rows,cols))`.
+Weight decay, if explicitly configured, multiplies parameters by `1-lr*wd`
+using the group's unscaled LR. The vector AdamW path retains source bias
+correction, `lerp_` first moment, squared second moment, and epsilon placement.
+Missing gradients skip state/decay/update entirely.
+
+Adaptive KL is evaluated once per minibatch: KL > .02 divides the scheduler LR
+by 1.5 with floor 1e-5; 0 < KL < .005 multiplies by 1.5 with cap .001;
+boundaries/zero leave it unchanged. P assigns this same scalar to **all** groups
+before the step. Muon's matrix RMS scaling happens internally afterward.
+
+Two independent source bf16 assumptions existed: C enables forward/loss bf16
+autocast in P, while `_zeropower_via_newtonschulz` unconditionally converts its
+working matrix to bf16 even when autocast is disabled. This port disables
+autocast and changes only that conversion to `.float()`. Model weights,
+gradients, momentum and AdamW state remain fp32. Muon itself needs no bf16.
+CPU tests execute the committed source optimizer in memory with exactly that
+single cast substitution, then compare parameters and every state entry after
+multiple steps, including tall/wide/conv/vector/scalar tensors, missing gradients,
+LR changes, nonzero decay and non-Nesterov settings. Equality is bitwise in these
+CPU fixtures; equality to the original bf16 arithmetic is neither expected nor
+claimed.
+
+### Parameter initialization audit
+
+The active source AME2Model and MoEModel call the same constructors in the same
+order as this port. There is no model-wide `apply`, orthogonal initializer,
+output-layer special scale, zero-output initialization, or post-construction
+reinitialization in this active path. Gaze/student models are outside the task.
+
+| Actor/critic layers | Source and port initialization |
+| --- | --- |
+| Actor fc_part (3->16), local_proj (64->96), prop_encoder (100->512->512->128), global_pool_mlp (96->64->64), query_mlp (192->512->512->96), output_mlp (288->512->512->29), every critic expert (516->512->512->23), router (516->512->512->16) | nn.Linear.reset_parameters: kaiming_uniform_(a=sqrt(5)), effective gain 1/sqrt(3), weight uniform +/-1/sqrt(fan_in); bias uniform +/-1/sqrt(fan_in) |
+| Actor cnn_part (1->8->48, 5x5) | nn.Conv2d.reset_parameters: same Kaiming a/gain, fan_in includes kernel area; bias uniform +/-1/sqrt(fan_in) |
+| Actor MHA in_proj_weight (288x96) | xavier_uniform_, gain 1 |
+| Actor MHA out_proj.weight (96x96) | Linear constructor default Kaiming uniform as above; no Xavier overwrite |
+| MHA in_proj_bias and out_proj.bias | zero, via MultiheadAttention._reset_parameters; no bias_k/bias_v parameters |
+| Actor log_std | log(1 * ones(29)) = exactly zero; std initially 1 |
+| Actor final output layer | ordinary Linear initialization above, no special gain or bias override |
+
+`tests/test_models.py` now compares every freshly constructed actor/critic tensor
+and each per-layer std against the pinned source with the same seed **before**
+weight transfer. All layers, all 16 experts, router, attention, biases and log_std
+are covered. Changed input/output dimensions follow the robot representation;
+comparison uses identical target dimensions rather than comparing incompatible
+23-joint tensors.
+
+## Strict difference audit
+
+Classification: **(a)** environment/simulator representation or resource change,
+allowed under the current contract; **(b)** algorithm/behavior change. The rows
+below group all differences recorded in PORT.md and this document, including
+superseded stages. Historical timings/measurements above remain historical;
+none is fresh Muon/GPU evidence. No GPU was used for this audit.
+
+| Recorded difference / inventory coverage | Class | Disposition and evidence / remaining limits |
+| --- | --- | --- |
+| PORT task registration, Isaac imports, manager/TensorDict plumbing, local CLI/runner, no installed-source edits | (a) | Local mjlab adapters; task math remains source. Metadata validation fails early on incompatible model/reward order. |
+| PORT robot differences 1-2: 29 joints, wrist actions/logstd/history, prop100 and critic516, name/order permutations | (a) | Robot/environment representation; derived dimensions tested against actual manifest. No architecture reduction. Source 23-joint checkpoints are incompatible. |
+| PORT robot differences 3-6: mjlab actuators, torque envelope/limits/armature/gains, per-joint action scale, pose/root height/default reference | (a) | Retained as the chosen mjlab robot representation; physical behavior necessarily differs. Preserve source clipping, delay, penalty fractions, scan .74 and randomization ranges. Reproducing original dynamics would require the source robot/actuator model and physics validation. |
+| PORT robot differences 7-12: body/COM/inertia/collision inventory, merged head/contour forces, foot geoms/priorities, symmetry and selectors, baseline-relative randomization | (a) | Explicit manifests/name maps; source selectors/reward math retained where signals exist. Separate merged-body force signals cannot be recovered from a parent net force; needs separate collidable bodies for that fidelity. |
+| PhysX vs MuJoCo solver/trajectories, friction static/dynamic/multiply, restitution, derived-state timing | (a) | Unavoidable simulator boundary; effective dynamic friction/max mixing documented above. No claim of trajectory equality. |
+| Contact force decoder, pair aggregation/history/timers, COM reset writes, FD acceleration and lazy cadence, ray grid/body-origin/yaw/drift | (a) | API adapters preserve numerical source semantics; CPU adapter/MDP/assembly tests. One-substep-old derived state remains a documented backend timing difference. |
+| Native diagnostic sensors and zero passive spring evaluation disabled | (a) | Unused sensors; runtime guards assert no missing teacher signal and zero omitted passive spring force; passive damping remains. |
+| Timing/horizon, actions, observations/noise, 23 rewards, five terminations, startup/reset distributions, curriculum, flat-patch/goal rules | (a) | Only API/robot mappings authorized. Source tensor fixture tests cover formulas, weights/order, distributions and reset ordering. No extra pushes/assistance/retuning, normalization, imitation, AMP or student task enabled. |
+| Terrain family allocation/row difficulty/60 columns, independent tile RNG, flat-patch sampler | (a) | Local generation/import representation preserves source family/distribution/patch rules. Per-tile deterministic RNG is an implementation-specific reproducibility stream; no claim of bitwise whole-board Isaac RNG identity. |
+| Legacy convex decomposition/static triangle flexes; native hfields, boxes, tilted caps, thick backing solids; box vs sheared stone sidewalls, seam overlaps | (a) | Simulator geometry approximations, with measured errors above. Legacy path retained for comparison. Source top meshes/targets retained; vertical-face ramps and historical pit floors change physical outcomes. Exact geometry needs a scalable static-mesh backend; reducing env count may allow more exact stone meshes. No algorithm/reward correction is used to hide these errors. |
+| Native target-patch failures (44/18000 on historical hfield board) | (a) | Source targets kept unchanged. Simulator surfaces differ; replacing target sampling would change task behavior and is not done. These counts do not apply automatically to later box-stone boards. |
+| Shared static scan BVH, filtered static-pair tables, parallel tile construction | (a) | Resource implementations; prior bitwise ray/contact/qpos equivalence recorded above. Shared static-only group asserted. |
+| Broadphase/filter, contact/constraint/match capacities, hfield candidate cap 384 | (a) | Simulator/resource settings; prior contact/drop checks above, overflow guards. Muon does not establish GPU capacity/stability. |
+| MuJoCo 3.11.0, mjviser/Warp pins and declared-range overrides | (a) | Dependency compatibility; frozen lock unchanged. No upgrade. CPU suite verifies Python distribution and loaded MuJoCo library. |
+| Source 4096 vs lab1024 / explicit512 envs, CPU smoke boards, gradient micro-batches | (a) | Resource settings. Smoke boards are labeled fixtures only. Full board unchanged in training profiles. Micro-batch loss weighting/renorm/KL and gradients tested; never clip or step per chunk. |
+| bf16 forward/loss and Newton-Schulz -> fp32 | (a) | Allowed precision adaptation, isolated above. No Adam substitution needed. |
+| Adam chosen instead of source Muon | (b) | **Restored:** Muon default, exact source grouping/settings/LR, fp32 cast only. Adam available only as a non-default experiment; checkpoint optimizer identity guards both directions. |
+| Fresh actor/critic initialization (weight transfer previously insufficient evidence) | (b), checked equal | No mismatch found; exact seeded fresh-state/per-layer std comparisons now precede transfer, including final actor layer and all biases. |
+| Lab10000 and fallback20000 updates vs source5000 | (b) | **Restored:** both profiles default5000. Equal total samples does not preserve entropy/curriculum exposure or update count. Old fallback/launch prose above is superseded; explicit CLI horizon overrides are experiments. |
+| Lab save every500 vs source2000 | (b) | **Restored:** both profiles2000. Completed-update filenames are local bookkeeping (first periodic save after2000 completed updates); source labels zero-based iteration. |
+| Micro-batching skipped unused Normal sample | (b) | **Restored:** consume one full minibatch Normal draw, matching source RNG advancement on CPU. Added post-update RNG equality; no per-chunk draws. GPU RNG equivalence remains untested. |
+| Checkpoint resumed entropy decay, scheduler scalar and RNG unlike source | (b) | **Restored:** load model/optimizer and iteration only; entropy and adaptive-LR scalar remain constructor values, RNG untouched. Saved scalar diagnostics do not override this. Source's first post-resume KL schedule therefore starts at .001 even if loaded optimizer groups had a lower LR. Optimizer moments/momentum/group LRs themselves restore exactly. |
+| Checkpoint format/order/source/optimizer guards and completed-update diagnostics | (a) | Local representation and validation; incompatible states fail before model mutation. No entropy/LR/RNG continuity promise beyond source semantics. No simulator state resume in either implementation. |
+| TorchScript deterministic export uses Identity vs nonexistent upstream Normal helper; ONNX unsupported | (b) | Source helper call cannot run (Normal has no as_deterministic_output_module). Local export returns the defined unsquashed mean, checked vs eager actor. Literal source failure can be reproduced by reintroducing that call; functional equivalence needs upstream to supply that helper or adopt the same mean wrapper. No training behavior changes. |
+| Source play overrides and custom map noise despite group corruption off | (a) | Preserved; exact play preset is separate from a hypothetical fully clean evaluation mode. Lighting/viewer/Nucleus assets are presentation only. |
+| Omitted unused algorithms/features (RND/discriminator/AMP/student/distributed), logging/W&B/diagnostics | (a) | Inactive in the single-device teacher path or observational only; diagnostic stop flags are explicit experiments. No network/algorithm substitution. |
+
+Uncertainty: the precise Isaac runtime is not pinned by AME-2; supplemental Isaac
+2.3.2 fixtures cannot prove its authors' exact runtime behavior. CPU fixtures are
+finite evidence, not an exhaustive proof of equal stochastic training processes.
+Muon memory/speed/long-run learning and GPU RNG behavior require later isolated
+lab validation. Existing Adam measurements must not be relabeled as Muon results.
+
+Audit CPU result (2026-12-07): full suite **72 passed, no skips**, 63.996 s;
+focused Muon tests **3 passed**, including serialized state/identical next step.
+Frozen sync succeeded and the lock is unchanged. See docs/validation.md for the
+CPU-only command. No claim is made about the occupied lab GPU.

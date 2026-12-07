@@ -54,9 +54,19 @@ class ModelsTest(unittest.TestCase):
                      flags=__future__.annotations.compiler_flag), namespace)
         obs = observations()
         groups = {'actor': ['teacher_prop', 'teacher_mapping'], 'critic': ['critic']}
+        torch.manual_seed(984)
         actor, critic = build_models(516)
+        torch.manual_seed(984)
         original_actor = namespace['AME2Model'](obs, groups, 'actor', 29, stochastic=True, noise_std_type='log')
         original_critic = namespace['MoEModel'](obs, groups, 'critic', 23)
+        # No weight transfer: compare every fresh layer, bias and log_std with the
+        # same source constructor RNG stream. Exact tensors imply equal distributions.
+        for local, source in ((actor, original_actor), (critic, original_critic)):
+            self.assertEqual(list(local.state_dict()), list(source.state_dict()))
+            for name, value in local.state_dict().items():
+                torch.testing.assert_close(value, source.state_dict()[name], atol=0, rtol=0, msg=name)
+                if value.numel() > 1:
+                    torch.testing.assert_close(value.std(), source.state_dict()[name].std(), atol=0, rtol=0)
         original_actor.load_state_dict(actor.state_dict())
         original_critic.load_state_dict(critic.state_dict())
         torch.testing.assert_close(actor(obs), original_actor(obs), atol=0, rtol=0)

@@ -19,10 +19,10 @@ SOURCE_HASHES = dict(ame2='34b6fe9eae6ff2c599ca6ecffa24c76e9bce8148',
                      isaac_fixture='a859a5f9d29c3afcfe05f77735e3aaf167c0894e')
 
 
-def checkpoint_metadata(layout, reward_names=REWARD_NAMES):
+def checkpoint_metadata(layout, reward_names=REWARD_NAMES, optimizer='Muon'):
     return dict(reward_names=list(reward_names), joint_names=list(layout.joint_names),
                 body_names=list(layout.body_names), contact_names=list(layout.contact_names),
-                source_hashes=SOURCE_HASHES, optimizer='Adam', precision='fp32')
+                source_hashes=SOURCE_HASHES, optimizer=optimizer, precision='fp32')
 
 
 class TeacherRunner:
@@ -43,7 +43,7 @@ class TeacherRunner:
         names = tuple(raw.reward_manager.active_terms)
         if names != REWARD_NAMES:
             raise ValueError('Expected the exact 23-term teacher reward order')
-        self.metadata = checkpoint_metadata(self.layout, names)
+        self.metadata = checkpoint_metadata(self.layout, names, train_cfg.get('algorithm', {}).get('optimizer', 'Muon'))
         actor, critic = build_models(self.layout.critic_dim, device)
         obs = env.get_observations().to(device)
         self.storage = RolloutStorage(train_cfg['num_steps_per_env'], obs, names)
@@ -183,8 +183,7 @@ class TeacherRunner:
 
     def save(self, path):
         state = dict(algorithm=self.alg.state_dict(), metadata=self.metadata,
-                     iteration=self.current_learning_iteration, cpu_rng=torch.get_rng_state())
-        if torch.cuda.is_available(): state['cuda_rng'] = torch.cuda.get_rng_state_all()
+                     iteration=self.current_learning_iteration)
         torch.save(state, path)
 
     def load(self, path, **kwargs):
@@ -193,9 +192,6 @@ class TeacherRunner:
             raise ValueError('Checkpoint reward/body/joint/source metadata mismatch')
         self.alg.load_state_dict(state['algorithm'])
         self.current_learning_iteration = state['iteration']
-        torch.set_rng_state(state['cpu_rng'].cpu())
-        if 'cuda_rng' in state and torch.cuda.is_available():
-            torch.cuda.set_rng_state_all([v.cpu() for v in state['cuda_rng']])
         return self.metadata
 
     def get_inference_policy(self, device=None):

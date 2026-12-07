@@ -4,11 +4,11 @@
 # e.g. scripts/launch_lab.sh lab_screen --diagnostics --stop-on-diagnostics --stop-after 150
 # With --diagnostics the trainer itself counts (and drops) the overflow lines (ame2_mjlab.diagnostics);
 # the awk filter below stays as a backstop.
-# Lab profile: 1024 envs, 10000 updates, save every 500; stones as exact boxes (static pair
+# Lab profile: 1024 envs, 5000 updates, save every 2000; stones as exact boxes (static pair
 # table override, shared scan BVH; docs/parity.md); exact PPO gradient accumulation over
 # 16 chunks per minibatch by default (MICRO=n to change; memory only); W&B scalars to project
 # ame2-mjlab, group = run name. Resource fallback (docs/parity.md): pass
-# --num-envs 512 --max-iterations 20000 (same samples). The backend prints one line per
+# --num-envs 512 (source 5000-update horizon retained). The backend prints one line per
 # skipped hfield cell when its geom-hfield contact cap overflows; those lines (and their
 # continuation line) are filtered out of the log so they cannot fill the disk. With the raised
 # cap (ame2_mjlab.hfield_contacts) they should not occur; check_overflow below counts any that do.

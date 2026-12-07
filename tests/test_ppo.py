@@ -133,7 +133,7 @@ class PpoTest(unittest.TestCase):
         alg.entropy_coef = .001; fill(alg); alg.update()
         self.assertEqual(alg.entropy_coef, .001)
 
-    def test_checkpoint_resume_next_update_and_metadata_guard(self):
+    def test_checkpoint_source_resume_semantics_and_metadata_guard(self):
         torch.manual_seed(44)
         first = algorithm(); fill(first); first.update()
         runner = TeacherRunner.__new__(TeacherRunner)
@@ -142,20 +142,20 @@ class PpoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             path = Path(directory)/'model.pt'
             runner.save(path)
-            fill(first); first.update()
-            expected = copy.deepcopy(first.state_dict())
             resumed = algorithm()
             other = TeacherRunner.__new__(TeacherRunner)
             other.alg = resumed; other.metadata = runner.metadata; other.device = 'cpu'
+            rng_before = torch.get_rng_state().clone()
             other.load(path)
             self.assertEqual(other.current_learning_iteration, 1)
-            fill(resumed); resumed.update()
+            torch.testing.assert_close(torch.get_rng_state(), rng_before, atol=0, rtol=0)
             for kind in ('actor', 'critic'):
-                for key, value in expected[kind].items():
+                for key, value in first.state_dict()[kind].items():
                     torch.testing.assert_close(resumed.state_dict()[kind][key], value, atol=0, rtol=0)
-            self.assertEqual(resumed.entropy_coef, first.entropy_coef)
-            self.assertEqual(resumed.learning_rate, first.learning_rate)
-            self.assertEqual(resumed.completed_updates, 2)
+            # Source load leaves scheduler/entropy scalars at constructor values.
+            self.assertEqual(resumed.entropy_coef, resumed.cfg.entropy_coef)
+            self.assertEqual(resumed.learning_rate, resumed.cfg.learning_rate)
+            self.assertEqual(resumed.optimizer.param_groups[0]['lr'], first.optimizer.param_groups[0]['lr'])
             other.metadata = {**runner.metadata, 'reward_names': list(reversed(REWARD_NAMES))}
             with self.assertRaises(ValueError): other.load(path)
 
@@ -201,7 +201,7 @@ class MicroBatchEquivalenceTest(unittest.TestCase):
 
     @staticmethod
     def _first_step_grads(alg):
-        """Clone all gradients at the first optimizer step (before Adam's elementwise scaling)."""
+        """Clone all gradients at the first optimizer step (before optimizer scaling)."""
         captured, step = [], alg.optimizer.step
         def record(*args, **kw):
             if not captured:
@@ -214,7 +214,9 @@ class MicroBatchEquivalenceTest(unittest.TestCase):
         a, b = self._pair(chunks, **cfg)
         ga, gb = self._first_step_grads(a), self._first_step_grads(b)
         torch.manual_seed(7); ma = a.update()
+        expected_rng = torch.get_rng_state().clone()
         torch.manual_seed(7); mb = b.update()
+        torch.testing.assert_close(torch.get_rng_state(), expected_rng, atol=0, rtol=0)
         self.assertAlmostEqual(a.learning_rate, b.learning_rate, places=12)
         for k in ma:
             self.assertAlmostEqual(ma[k], mb[k], delta=1e-5*max(1., abs(ma[k])))

@@ -1,14 +1,14 @@
 # AME-2 on mjlab
 
 Teacher-only port of `Ame2-G1`: mjlab's nominal 29-joint G1, AME-2 map encoder,
-16-expert/23-output critic, local PPO, Adam and fp32. No AMP, motion data or
+16-expert/23-output critic, local PPO, Muon (matrix weights) / AdamW (vectors) and fp32. No AMP, motion data or
 student pipeline. [PORT.md](PORT.md) is the contract; stage evidence is in
 [PROGRESS.md](PROGRESS.md).
 
 | Profile | Environments | Iterations |
 | --- | ---: | ---: |
 | source | 4096 | 5000 |
-| lab | **1024 provisional** | 10000 |
+| lab | **1024 provisional for Muon** | 5000 |
 
 The profiles otherwise match. Both retain the 10×60 source terrain board.
 Lab's environment count requires measurement on the RTX 2080 Ti (11 GB).

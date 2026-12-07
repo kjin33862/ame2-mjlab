@@ -4,7 +4,7 @@
 """Source teacher settings with the two explicitly requested resource profiles.
 
 Lab's 1024 envs were measured on the RTX 2080 Ti (11 GB) in stage 8.
-The profiles differ only in environment count, iteration count and save interval.
+The profiles differ only in environment count.
 """
 from dataclasses import asdict, dataclass, field, replace
 from ame2_mjlab.learning.ppo import PPOCfg
@@ -33,10 +33,9 @@ class RunConfig:
 
 
 SOURCE = RunConfig()
-# Resource settings only: env count, update count and checkpoint cadence (500, so a crash
-# near the 11 GB limit loses at most 500 updates). Learning settings are identical to SOURCE.
-LAB = replace(SOURCE, num_envs=1024, max_iterations=10000, save_interval=500)
-LAB_ENV_COUNT_STATUS = ('MEASURED: 1024 environments on RTX 2080 Ti 11 GB with --micro-batches 4, '
+# Only environment count differs; retain the source training horizon and save cadence.
+LAB = replace(SOURCE, num_envs=1024)
+LAB_ENV_COUNT_STATUS = ('Historical Adam measurement, not a Muon capacity validation: 1024 environments on RTX 2080 Ti 11 GB with --micro-batches 4, '
                         'peak process VRAM 10294 MiB, 15.9 s per iteration (stage 8)')
 
 

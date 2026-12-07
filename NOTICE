@@ -99,8 +99,10 @@ Stage 6 actual adaptations (targets relative to src/ame2_mjlab/):
   optimizer, timeout bridge, per-head values and critic-only symmetry paths.
 - learning/runner.py <- A rsl_rl/rsl_rl/runners/on_policy_runner.py teacher
   rollout/save/load/export flow, with local metadata guards, exact completed
-  updates/entropy/LR state and RNG preservation. No distributed, RND, AMP,
-  distillation or Muon implementation is included.
+  updates and optimizer state, with source entropy/LR/RNG load semantics. No distributed, RND, AMP,
+  or distillation implementation is included.
+- learning/muon.py <- A rsl_rl/rsl_rl/utils/muon.py, copied with only the
+  Newton-Schulz working dtype changed from bf16 to fp32 for RTX 2080 Ti.
 Original ETH Zurich/NVIDIA BSD headers are preserved on these adaptations.
 
 Stage 7 actual adaptations (targets relative to src/ame2_mjlab/):
