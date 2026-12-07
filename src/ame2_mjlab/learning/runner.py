@@ -4,6 +4,7 @@
 """Local teacher runner; checkpoints/logs are runtime artifacts only."""
 from dataclasses import asdict
 import json
+import time
 from pathlib import Path
 import torch
 from .models import build_models
@@ -89,6 +90,7 @@ class TeacherRunner:
             for iteration in range(self.current_learning_iteration, end):
                 episode_logs = {}
                 done_len, done_ret = [], []
+                t_start = self._sync_time()
                 with torch.inference_mode():
                     for _ in range(self.cfg['num_steps_per_env']):
                         actions = self.alg.act(obs)
@@ -110,7 +112,9 @@ class TeacherRunner:
                             done_len.append(ep_len[done].clone()); done_ret.append(ep_ret[done].clone())
                             ep_len[done] = 0; ep_ret[done] = 0
                     self.storage.compute_returns(self.alg.critic(obs))
+                t_rollout = self._sync_time()
                 metrics = self.alg.update()
+                t_update = self._sync_time()
                 if str(self.device).startswith('cuda'):
                     # Return the update's cached blocks: the simulator (Warp) allocates outside PyTorch.
                     torch.cuda.empty_cache()
@@ -120,6 +124,10 @@ class TeacherRunner:
                 scalars['PPO/entropy_coef'] = self.alg.entropy_coef
                 scalars['PPO/learning_rate'] = self.alg.learning_rate
                 scalars['Policy/mean_noise_std'] = self.action_std()
+                # Timing (logging only): rollout = env steps + acting + returns; update = PPO update.
+                scalars['Perf/rollout_s'] = t_rollout-t_start
+                scalars['Perf/update_s'] = t_update-t_rollout
+                scalars['Perf/iteration_s'] = time.perf_counter()-t_start
                 scalars.update(self.minibatch_scalars())
                 if self.diagnostics is not None:
                     scalars.update(self.diagnostics.finish_iteration())
@@ -141,7 +149,8 @@ class TeacherRunner:
                       f"lr {self.alg.learning_rate:.2e} kl_mean {scalars['PPO_minibatch/kl_mean']:.4f} "
                       + (f"spikes {scalars['Diag/all/spike_episodes']} tunnel_eps {scalars['Diag/all/tunnel_episodes']} "
                          f"tunnel_steps {scalars['Diag/all/tunnel_steps']} overflow {scalars['Diag/all/overflow_lines']}"
-                         if self.diagnostics is not None else ''), flush=True)
+                         if self.diagnostics is not None else '')
+                      + f" rollout_s {scalars['Perf/rollout_s']:.2f} update_s {scalars['Perf/update_s']:.2f}", flush=True)
                 if self.diagnostics is not None and self.stop_on_diagnostics:
                     t = self.diagnostics.totals
                     if t['tunnel_steps'] or t['overflow_lines']:
@@ -154,6 +163,11 @@ class TeacherRunner:
             if self.writer: self.writer.close()
             if self.wandb_run is not None:
                 self.wandb_run.finish(); self.wandb_run = None
+
+    def _sync_time(self):
+        if str(self.device).startswith('cuda'):
+            torch.cuda.synchronize()
+        return time.perf_counter()
 
     def minibatch_scalars(self):
         log = self.alg.minibatch_log

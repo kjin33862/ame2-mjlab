@@ -88,19 +88,25 @@ def train():
                    help='resource override of the profile env count (docs/parity.md)')
     p.add_argument('--max-iterations', type=int, default=None,
                    help='explicit training-horizon experiment; differs from the faithful 5000-update baseline')
+    p.add_argument('--save-interval', type=int, default=None,
+                   help='resource override of the checkpoint cadence (profile default unchanged)')
+    p.add_argument('--board-cols', type=int, default=None,
+                   help='resource setting: number of terrain columns (column realizations of the same family '
+                        'distribution; default 60 as in the source; docs/parity.md)')
     p.add_argument('--stones', choices=('hfield', 'box', 'mesh'), default='hfield',
                    help='stones terrain representation (simulator adaptation; see docs/parity.md)')
     args = p.parse_args()
     from .tasks.g1.rl_cfg import run_config, LAB_ENV_COUNT_STATUS
     run = run_config(args.profile)
-    if args.num_envs is not None or args.max_iterations is not None:
+    if args.num_envs is not None or args.max_iterations is not None or args.save_interval is not None:
         from dataclasses import replace as _replace
         run = _replace(run, num_envs=args.num_envs or run.num_envs,
-                       max_iterations=args.max_iterations or run.max_iterations)
+                       max_iterations=args.max_iterations or run.max_iterations,
+                       save_interval=args.save_interval or run.save_interval)
     if args.print_config:
         print(json.dumps(dict(profile=args.profile, run=run.to_dict(),
                               lab_env_count_status=LAB_ENV_COUNT_STATUS,
-                              terrain_board=dict(rows=10, columns=60, tile_size=[12, 12])), indent=2))
+                              terrain_board=dict(rows=10, columns=args.board_cols or 60, tile_size=[12, 12])), indent=2))
         return
     configure_cache()
     if args.smoke:
@@ -113,6 +119,8 @@ def train():
     env_cfg = make_env_cfg(args.profile)
     env_cfg.scene.num_envs = run.num_envs
     set_stones(env_cfg, args.stones)
+    if args.board_cols is not None:
+        env_cfg.scene.terrain.source_cfg.num_cols = args.board_cols
     env = RslRlVecEnvWrapper(Ame2Env(env_cfg, device=args.device), clip_actions=100.)
     try:
         log_dir = args.log_dir or Path('logs/ame2')/datetime.now().strftime('%Y%m%d_%H%M%S')
