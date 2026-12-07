@@ -23,6 +23,8 @@ import subprocess
 import threading
 import time
 
+import numpy as np
+
 
 class VramSampler:
     """Samples this process's and the device's used memory via nvidia-smi."""
@@ -69,23 +71,18 @@ def sync(device):
 def model_stats(env):
     import mujoco
     m = env.sim.mj_model
-    names = [m.geom(i).name for i in range(m.ngeom)]
-    terrain = [i for i, n in enumerate(names) if n.startswith('terrain_') or n.startswith('outer_border')]
-    collide = [i for i in terrain if m.geom_contype[i] or m.geom_conaffinity[i]]
-    robot_prims = [i for i in range(m.ngeom) if i not in terrain and m.geom_type[i] in (
-        mujoco.mjtGeom.mjGEOM_SPHERE, mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_BOX,
-        mujoco.mjtGeom.mjGEOM_CYLINDER) and (m.geom_contype[i] & 1 or m.geom_conaffinity[i] & 1)]
+    terrain_body = m.body('terrain').id
+    terrain = np.flatnonzero(m.geom_bodyid == terrain_body)
+    types = {mujoco.mjtGeom(t).name.replace('mjGEOM_', '').lower(): int((m.geom_type[terrain] == t).sum())
+             for t in np.unique(m.geom_type[terrain])}
     d = env.sim.wp_data
-    return dict(ngeom=int(m.ngeom), terrain_geoms=len(terrain), terrain_collision_geoms=len(collide),
-                convex_pieces=sum('_piece_' in names[i] for i in collide),
-                convex_box_components=sum('_piece_' not in names[i] and not names[i].startswith('outer_border')
-                                          for i in collide),
-                ray_only_surface_meshes=sum(names[i].endswith('_surface') for i in terrain),
+    return dict(ngeom=int(m.ngeom), terrain_geoms=int(len(terrain)), terrain_geom_types=types,
+                nhfield=int(m.nhfield), nhfielddata=int(m.nhfielddata),
                 nmesh=int(m.nmesh), nmeshvert=int(m.nmeshvert), nmeshface=int(m.nmeshface),
-                nmeshgraph=int(getattr(m, 'nmeshgraph', 0)),
                 nflex=int(m.nflex), nflexvert=int(m.nflexvert), nflexelem=int(m.nflexelem),
-                robot_primitive_geoms_tested_per_triangle=len(robot_prims),
                 nbody=int(m.nbody), nv=int(m.nv),
+                terrain_cfg=dict(collision=env.cfg.scene.terrain.collision, hfield_pitch=env.cfg.scene.terrain.hfield_pitch,
+                                 stones=env.cfg.scene.terrain.stones, stones_pitch=env.cfg.scene.terrain.stones_pitch),
                 nconmax_per_env=env.cfg.sim.nconmax, njmax_per_env=env.cfg.sim.njmax,
                 naconmax_total=int(d.naconmax), njmax=int(d.njmax),
                 contact_sensor_maxmatch=env.cfg.sim.contact_sensor_maxmatch,
@@ -99,17 +96,23 @@ def contact_usage(env):
     nefc = env.sim.data.nefc
     flex = d.contact.flex.numpy()[:nacon] if nacon else None
     out = dict(nacon=nacon, naconmax=int(d.naconmax), max_nefc=int(torch.as_tensor(nefc).max()), njmax=int(d.njmax))
-    if flex is not None:
+    if flex is not None and env.sim.mj_model.nflex:
         out['flex_contacts'] = int(((flex[:, 0] >= 0) | (flex[:, 1] >= 0)).sum())
         out['geom_contacts'] = nacon-out['flex_contacts']
     return out
 
 
-def make_env(num_envs, device, wrap=False):
+def make_env(num_envs, device, wrap=False, pitch=None, stones=None, stones_pitch=None):
     from ame2_mjlab.tasks.g1.env_cfg import make_env_cfg
     from ame2_mjlab.tasks.g1.environment import Ame2Env
     cfg = make_env_cfg('lab')
     cfg.scene.num_envs = num_envs  # explicit probe override; board unchanged
+    if pitch is not None:
+        cfg.scene.terrain.hfield_pitch = pitch
+    if stones is not None:
+        cfg.scene.terrain.stones = stones
+    if stones_pitch is not None:
+        cfg.scene.terrain.stones_pitch = stones_pitch
     env = Ame2Env(cfg, device=device)
     if wrap:
         from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
@@ -140,7 +143,7 @@ def terrain(args):
     with VramSampler() as vram:
         base = vram.sample()[1]
         t = time.perf_counter()
-        env, _ = make_env(args.num_envs, args.device)
+        env, _ = make_env(args.num_envs, args.device, pitch=args.hfield_pitch, stones=args.stones, stones_pitch=args.stones_pitch)
         out['build_s'] = time.perf_counter()-t
         sync(args.device)
         out['model'] = model_stats(env)
@@ -157,6 +160,8 @@ def terrain(args):
         out['env_policy_step_s'] = (time.perf_counter()-t)/args.steps
         out.update(time_physics(env, args.device, args.steps*4))
         out['contacts'] = contact_usage(env)
+        if args.checks:
+            out['broadphase_equivalence'] = broadphase_equivalence(env)
         out['process_vram_peak_mib'] = vram.peak_process_mib
         out['device_vram_peak_mib'] = vram.peak_device_mib
     env.close()
@@ -167,15 +172,15 @@ def probe(args):
     import torch
     from ame2_mjlab.learning.runner import TeacherRunner
     from ame2_mjlab.tasks.g1.rl_cfg import run_config
-    out = dict(mode='probe', num_envs=args.num_envs, device=args.device, iterations=args.iterations)
+    out = dict(mode='probe', num_envs=args.num_envs, device=args.device, iterations=args.iterations, micro_batches=args.micro_batches)
     run = run_config('lab').to_dict()
     with VramSampler() as vram:
         t = time.perf_counter()
-        env, wrapped = make_env(args.num_envs, args.device, wrap=True)
+        env, wrapped = make_env(args.num_envs, args.device, wrap=True, pitch=args.hfield_pitch, stones=args.stones, stones_pitch=args.stones_pitch)
         out['build_s'] = time.perf_counter()-t
         out['process_vram_after_env_mib'] = vram.sample()[0]
         out['model'] = model_stats(env)
-        runner = TeacherRunner(wrapped, run, None, args.device)
+        runner = TeacherRunner(wrapped, run, None, args.device, micro_batches=args.micro_batches)
         out['process_vram_after_runner_mib'] = vram.sample()[0]
         timings = dict(update=[])
         update = runner.alg.update
@@ -204,10 +209,15 @@ def probe(args):
         out['s_rollout'] = out['s_per_iteration']-out['s_update']
         out['steps_per_s'] = args.num_envs*run['num_steps_per_env']/out['s_per_iteration']
         out['contacts'] = contact_usage(env)
-        if args.checks:
-            out['checks'] = checks(env, wrapped, runner, run, args)
         out['torch_peak_allocated_bytes'] = torch.cuda.max_memory_allocated(args.device)
         out['torch_peak_reserved_bytes'] = torch.cuda.max_memory_reserved(args.device)
+        out['process_vram_peak_before_checks_mib'] = vram.peak_process_mib
+        save(args, out)    # keep timings/VRAM even if a check fails
+        if args.checks:
+            try:
+                out['checks'] = checks(env, wrapped, runner, run, args)
+            except Exception as e:
+                out['checks_error'] = repr(e)[:500]
         out['process_vram_peak_mib'] = vram.peak_process_mib
         out['device_vram_peak_mib'] = vram.peak_device_mib
     env.close()
@@ -230,7 +240,7 @@ def checks(env, wrapped, runner, run, args):
             sums_ok &= comps.shape[-1] == 23 and bool(torch.allclose(comps.sum(-1), reward, atol=1e-5, rtol=1e-5))
             usage = contact_usage(env)
             max_nacon, max_nefc = max(max_nacon, usage['nacon']), max(max_nefc, usage['max_nefc'])
-            flex_contacts += usage.get('flex_contacts', 0); geom_contacts += usage.get('geom_contacts', 0)
+            flex_contacts += usage.get('flex_contacts', 0); geom_contacts += usage.get('geom_contacts', usage['nacon'])
     result.update(steps=args.check_steps, finite_obs_rewards=finite, components_sum_to_reward=sums_ok,
                   reward_names_match=tuple(env.reward_manager.active_terms) == REWARD_NAMES,
                   max_nacon=max_nacon, naconmax=int(env.sim.wp_data.naconmax),
@@ -257,26 +267,57 @@ def checks(env, wrapped, runner, run, args):
     return result
 
 
+def broadphase_equivalence(env):
+    """Same state: contacts from the backend default broadphase vs the configured one."""
+    import mujoco_warp as mjwarp
+    from mujoco_warp._src.types import BroadphaseType, BroadphaseFilter
+    m, d = env.sim.wp_model, env.sim.wp_data
+    saved = (m.opt.broadphase, m.opt.broadphase_filter)
+    qpos, qvel = d.qpos.numpy().copy(), d.qvel.numpy().copy()
+    sets = {}
+    for name, bp, flt in [('default_SAP_SEGMENTED_OBB', BroadphaseType.SAP_SEGMENTED,
+                           BroadphaseFilter.PLANE | BroadphaseFilter.SPHERE | BroadphaseFilter.OBB),
+                          ('configured', *saved)]:
+        m.opt.broadphase, m.opt.broadphase_filter = bp, flt
+        d.qpos.assign(qpos); d.qvel.assign(qvel)
+        mjwarp.kinematics(m, d); mjwarp.com_pos(m, d); mjwarp.collision(m, d)
+        n = int(d.nacon.numpy()[0])
+        g = d.contact.geom.numpy()[:n]; w = d.contact.worldid.numpy()[:n]
+        sets[name] = {(int(a), int(min(x, y)), int(max(x, y))) for a, (x, y) in zip(w, g)}
+    m.opt.broadphase, m.opt.broadphase_filter = saved
+    env.sim.forward()
+    a, b = sets['default_SAP_SEGMENTED_OBB'], sets['configured']
+    return dict(configured=f'{saved[0].name}/{int(saved[1])}', default_contacts=len(a), configured_contacts=len(b),
+                only_default=len(a-b), only_configured=len(b-a))
+
+
 def collision_paths(env):
-    """Per-family counts of envs currently touching a triangle flex vs a terrain mesh geom."""
-    import numpy as np
+    """Per-family envs currently touching each terrain collision geom type (box/hfield/mesh)."""
+    import mujoco
     terrain = env.scene.terrain
     m, d = env.sim.mj_model, env.sim.wp_data
     nacon = int(env.sim.data.nacon.item())
-    geom = d.contact.geom.numpy()[:nacon]; flex = d.contact.flex.numpy()[:nacon]
-    world = d.contact.worldid.numpy()[:nacon]
-    names = np.array([m.geom(i).name for i in range(m.ngeom)])
-    is_terrain = np.char.startswith(names, 'terrain_') | np.char.startswith(names, 'outer_border')
-    flex_hit = (flex >= 0).any(1)
-    mesh_hit = ((geom >= 0) & is_terrain[np.clip(geom, 0, None)]).any(1) & ~flex_hit
-    columns = terrain.terrain_types.cpu().numpy()
-    families = np.array(terrain.column_names)[columns]
+    geom = d.contact.geom.numpy()[:nacon]; world = d.contact.worldid.numpy()[:nacon]
+    terrain_body = m.body('terrain').id
+    families = np.array(terrain.column_names)[terrain.terrain_types.cpu().numpy()]
     out = {}
     for fam in sorted(set(families)):
         envs = set(np.nonzero(families == fam)[0])
-        out[fam] = dict(envs=len(envs), touching_flex=len(set(world[flex_hit]) & envs),
-                        touching_mesh=len(set(world[mesh_hit]) & envs))
+        row = dict(envs=len(envs))
+        for t in (mujoco.mjtGeom.mjGEOM_BOX, mujoco.mjtGeom.mjGEOM_HFIELD, mujoco.mjtGeom.mjGEOM_MESH):
+            hit = np.zeros(len(geom), bool)
+            for side in (0, 1):
+                g = geom[:, side]
+                ok = g >= 0
+                hit[ok] |= (m.geom_bodyid[g[ok]] == terrain_body) & (m.geom_type[g[ok]] == t)
+            row['touching_'+mujoco.mjtGeom(t).name.replace('mjGEOM_', '').lower()] = len(set(world[hit]) & envs)
+        out[fam] = row
     return out
+
+
+def save(args, out):
+    out = dict(out, pid=os.getpid())
+    (Path(args.out_dir)/f'{args.mode}_{args.num_envs}{args.tag}.json').write_text(json.dumps(out, indent=2, default=str))
 
 
 def main():
@@ -289,6 +330,11 @@ def main():
     p.add_argument('--checks', action='store_true')
     p.add_argument('--check-steps', type=int, default=48)
     p.add_argument('--out-dir', default='logs/stage8')
+    p.add_argument('--hfield-pitch', type=float)
+    p.add_argument('--stones', choices=('mesh', 'box', 'hfield'))
+    p.add_argument('--stones-pitch', type=float)
+    p.add_argument('--micro-batches', type=int, default=1)
+    p.add_argument('--tag', default='')
     args = p.parse_args()
     if not 1 <= args.iterations <= 10 or not 1 <= args.steps <= 200:
         raise ValueError('Probes are bounded: 1..10 iterations, 1..200 steps')
@@ -298,7 +344,7 @@ def main():
     out = terrain(args) if args.mode == 'terrain' else probe(args)
     out['pid'] = os.getpid()
     text = json.dumps(out, indent=2, default=str)
-    (Path(args.out_dir)/f'{args.mode}_{args.num_envs}.json').write_text(text)
+    save(args, out)
     print(text)
 
 

@@ -52,3 +52,25 @@ def board_plans(cfg, workers=None):
                              initargs=(wp.config.kernel_cache_dir,)) as pool:
         # map preserves submission order regardless of completion order.
         yield from pool.map(_build, jobs, chunksize=1)
+
+
+def _build_native(args):
+    cfg, (row, column, family, difficulty, seed), pitch, stones, stones_pitch = args
+    from .native import native_from_plan
+    tile, geoms = native_from_plan(cfg, family, difficulty, seed, row, column, pitch=pitch, stones=stones,
+                                   stones_pitch=stones_pitch)
+    return row, column, tile.origin, tile.target_patches, geoms
+
+
+def board_native(cfg, pitch, stones, stones_pitch=.025, workers=None):
+    """Yield (row, column, origin, target_patches, native_geoms) in tile_plan order."""
+    workers = default_workers() if workers is None else workers
+    jobs = [(cfg, entry, pitch, stones, stones_pitch) for entry in tile_plan(cfg)]
+    if workers <= 1 or len(jobs) <= 1:
+        yield from map(_build_native, jobs)
+        return
+    import warp as wp
+    context = multiprocessing.get_context('spawn')
+    with ProcessPoolExecutor(min(workers, len(jobs)), mp_context=context, initializer=_init_worker,
+                             initargs=(wp.config.kernel_cache_dir,)) as pool:
+        yield from pool.map(_build_native, jobs, chunksize=1)

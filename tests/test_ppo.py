@@ -181,3 +181,50 @@ class PpoTest(unittest.TestCase):
         self.assertIn('Log/TerrainLevel/Terrain_stones', runner.writer.keys)
         self.assertIn('Log/SuccessRate/Terrain_stones', runner.writer.keys)
         self.assertTrue(runner.writer.closed)
+
+
+class MicroBatchEquivalenceTest(unittest.TestCase):
+    """Gradient accumulation over micro-batches must reproduce the minibatch update."""
+
+    def _pair(self, **cfg):
+        from ame2_mjlab.learning.models import build_models
+        torch.manual_seed(0)
+        actor, critic = build_models(516, 'cpu')
+        obs = fixed_observation()
+        storage = RolloutStorage(2, obs, REWARD_NAMES)
+        alg = PPO(actor, critic, storage, CriticReflection(nominal_layout()),
+                  replace(PPOCfg(), num_learning_epochs=2, num_mini_batches=2, **cfg))
+        fill(alg)
+        other = copy.deepcopy(alg)
+        other.micro_batches = 3
+        return alg, other
+
+    @staticmethod
+    def _first_step_grads(alg):
+        """Clone all gradients at the first optimizer step (before Adam's elementwise scaling)."""
+        captured, step = [], alg.optimizer.step
+        def record(*args, **kw):
+            if not captured:
+                captured.append([q.grad.detach().clone() for q in list(alg.actor.parameters())+list(alg.critic.parameters())])
+            return step(*args, **kw)
+        alg.optimizer.step = record
+        return captured
+
+    def _check(self, **cfg):
+        a, b = self._pair(**cfg)
+        ga, gb = self._first_step_grads(a), self._first_step_grads(b)
+        torch.manual_seed(7); ma = a.update()
+        torch.manual_seed(7); mb = b.update()
+        self.assertAlmostEqual(a.learning_rate, b.learning_rate, places=12)
+        for k in ma:
+            self.assertAlmostEqual(ma[k], mb[k], delta=1e-5*max(1., abs(ma[k])))
+        names = [n for n, _ in a.actor.named_parameters()]+[n for n, _ in a.critic.named_parameters()]
+        for name, x, y in zip(names, ga[0], gb[0]):
+            scale = max(x.abs().max().item(), 1e-12)
+            self.assertLess((x-y).abs().max().item()/scale, 1e-4, name)
+
+    def test_chunked_update_matches_minibatch_update(self):
+        self._check()
+
+    def test_chunked_update_matches_with_value_loss_renorm(self):
+        self._check(renorm_max_value_loss=1e-6)

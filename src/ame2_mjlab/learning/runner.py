@@ -26,8 +26,13 @@ def checkpoint_metadata(layout, reward_names=REWARD_NAMES):
 
 
 class TeacherRunner:
-    def __init__(self, env, train_cfg, log_dir=None, device='cpu'):
+    wandb_project = None    # optional W&B project (scalars only)
+    wandb_run = None
+
+    def __init__(self, env, train_cfg, log_dir=None, device='cpu', wandb_project=None, micro_batches=1):
         self.env, self.cfg, self.device = env, train_cfg, device
+        self.wandb_project = wandb_project
+        self.wandb_run = None
         self.log_dir = Path(log_dir) if log_dir else None
         self.layout = nominal_layout()
         raw = getattr(env, 'unwrapped', env)
@@ -40,6 +45,7 @@ class TeacherRunner:
         self.storage = RolloutStorage(train_cfg['num_steps_per_env'], obs, names)
         algorithm_cfg = PPOCfg(**train_cfg['algorithm']) if 'algorithm' in train_cfg else PPOCfg()
         self.alg = PPO(actor, critic, self.storage, CriticReflection(self.layout), algorithm_cfg)
+        self.alg.micro_batches = micro_batches   # memory only; same gradients (see PPO._update_chunked)
         self.current_learning_iteration = 0
         self.writer = None
 
@@ -52,12 +58,21 @@ class TeacherRunner:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             self.writer = SummaryWriter(str(self.log_dir))
             (self.log_dir/'run_metadata.json').write_text(json.dumps(dict(config=self.cfg, **self.metadata), indent=2))
+            if self.wandb_project and self.wandb_run is None:
+                # Scalars only (no media). Credentials come from the user's W&B login; never printed here.
+                import wandb
+                self.wandb_run = wandb.init(project=self.wandb_project, name=self.log_dir.name, dir=str(self.log_dir),
+                                            config=dict(config=self.cfg, **self.metadata), resume='allow')
         self.alg.actor.train(); self.alg.critic.train()
         obs = self.env.get_observations().to(self.device)
         end = self.current_learning_iteration+num_learning_iterations
+        num_envs = self.storage.num_envs
+        ep_len = torch.zeros(num_envs, device=self.device)
+        ep_ret = torch.zeros(num_envs, device=self.device)
         try:
             for iteration in range(self.current_learning_iteration, end):
                 episode_logs = {}
+                done_len, done_ret = [], []
                 with torch.inference_mode():
                     for _ in range(self.cfg['num_steps_per_env']):
                         actions = self.alg.act(obs)
@@ -71,21 +86,51 @@ class TeacherRunner:
                             {**extras, 'reward_components': extras['reward_components'].to(self.device),
                              'time_outs': extras['time_outs'].to(self.device)})
                         obs = next_obs.to(self.device)
+                        ep_len += 1; ep_ret += rewards.to(self.device)
+                        done = dones.to(self.device).bool()
+                        if done.any():
+                            done_len.append(ep_len[done].clone()); done_ret.append(ep_ret[done].clone())
+                            ep_len[done] = 0; ep_ret[done] = 0
                     self.storage.compute_returns(self.alg.critic(obs))
                 metrics = self.alg.update()
+                if str(self.device).startswith('cuda'):
+                    # Return the update's cached blocks: the simulator (Warp) allocates outside PyTorch.
+                    torch.cuda.empty_cache()
                 self.current_learning_iteration = iteration+1
+                scalars = {key: sum(values)/len(values) for key, values in episode_logs.items()}
+                scalars.update({'Loss/'+key: value for key, value in metrics.items()})
+                scalars['PPO/entropy_coef'] = self.alg.entropy_coef
+                scalars['PPO/learning_rate'] = self.alg.learning_rate
+                scalars['Policy/mean_noise_std'] = self.action_std()
+                if done_len:
+                    scalars['Train/mean_episode_length'] = torch.cat(done_len).float().mean().item()
+                    scalars['Train/mean_episode_return'] = torch.cat(done_ret).float().mean().item()
                 if self.writer:
-                    for key, values in episode_logs.items():
-                        self.writer.add_scalar(key, sum(values)/len(values), iteration+1)
-                    for key, value in metrics.items(): self.writer.add_scalar('Loss/'+key, value, iteration+1)
-                    self.writer.add_scalar('PPO/entropy_coef', self.alg.entropy_coef, iteration+1)
-                    self.writer.add_scalar('PPO/learning_rate', self.alg.learning_rate, iteration+1)
+                    for key, value in scalars.items():
+                        self.writer.add_scalar(key, value, iteration+1)
+                if self.wandb_run is not None:
+                    self.wandb_run.log(scalars, step=iteration+1)
                 if self.log_dir and (iteration+1)%self.cfg['save_interval'] == 0:
                     self.save(self.log_dir/f'model_{iteration+1}.pt')
             if self.log_dir:
                 self.save(self.log_dir/f'model_{self.current_learning_iteration}.pt')
         finally:
             if self.writer: self.writer.close()
+            if self.wandb_run is not None:
+                self.wandb_run.finish(); self.wandb_run = None
+
+    def action_std(self):
+        actor = self.alg.actor
+        if hasattr(actor, 'std'):
+            return actor.std.detach().mean().item()
+        if hasattr(actor, 'log_std'):
+            return actor.log_std.detach().exp().mean().item()
+        for module in actor.modules():
+            if hasattr(module, 'std') and isinstance(module.std, torch.nn.Parameter):
+                return module.std.detach().mean().item()
+            if hasattr(module, 'log_std') and isinstance(module.log_std, torch.nn.Parameter):
+                return module.log_std.detach().exp().mean().item()
+        return float('nan')
 
     def save(self, path):
         state = dict(algorithm=self.alg.state_dict(), metadata=self.metadata,

@@ -186,3 +186,31 @@
 - Added `scripts/lab_probe.py` (bounded terrain/learning probes with peak process VRAM,
   timings and GPU checks). It requires a buildable board and has not yet run on GPU.
 - CPU suite after the refactor: 48 run, 46 passed, 2 skipped. No training ran.
+
+## Stage 8 (continued) — native terrain, 1024-env probe
+
+- Native terrain (`terrains/native.py`, default `collision="native"`): every tile is rebuilt
+  from its unchanged source meshes (boxes, hfield caps, hfields). The full board builds in
+  about 19 s: 9,174 geoms, 1,130 hfields, no flexes. All 600 tiles convert, including the
+  three climb_up tiles and the 30 stair_up tiles the stage-7 importer could not build.
+  Representations, pitches, memory and measured errors: docs/parity.md.
+- Stones are one hfield per tile at 0.025 m, because the pinned `put_model` enumerates all
+  geom pairs unconditionally. The heightfield families use 0.05 m (the finest pitch within
+  the ≈ 3 GB terrain budget). The stones gap gate passes at 0.025 m: worst narrowing
+  0.85 cm, 0 gaps closed (8,313 pairs, hardest level).
+- Simulator settings: NXN broadphase with the AABB filter (identical contact set on the
+  same state; collision about 7× faster). Seam overlaps of 0.1 mm for hfields and boxes
+  (0 seam-ray misses on 298k rays).
+- PPO: optional exact gradient accumulation (`--micro-batches`; same gradients, tested).
+  `torch.cuda.empty_cache()` after each update; W&B scalar logging (`--wandb-project`).
+- Tests: CPU suite 57 run, 55 passed, 2 skipped (IsaacLab absent). Added test_native.py and
+  the micro-batch equivalence tests.
+- GPU, 1024 envs, `--micro-batches 4`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`:
+  - peak process VRAM 10,294 MiB;
+  - 15.9 s per iteration (rollout 3.9 s, update 11.9 s), projecting 44.1 h for 10k iterations;
+  - finite values, 23-term sums, capacity (≤ 232 of 2,048 constraints per env) and checkpoint
+    round trip all pass. With 1–2 micro-batches the update runs out of memory.
+- **Blocking:** 44 of 18,000 source target patches (35 stones, 9 obstacles) fail the source
+  flatness rule on the native surface. In each, one ring point lies within one hfield pitch
+  of a 0.3–3 m vertical step. Resolving this changes goals, so it awaits a decision.
+  No training has been launched.

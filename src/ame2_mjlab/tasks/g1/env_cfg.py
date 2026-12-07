@@ -31,6 +31,8 @@ class Ame2EnvCfg(ManagerBasedRlEnvCfg):
     ame2_corruption: bool = True
     ame2_schedules: bool = True
     ame2_pair_cfgs: dict = field(default_factory=dict)
+    ame2_broadphase: str | None = 'NXN'       # simulator setting; None keeps the backend's automatic choice
+    ame2_broadphase_filter: tuple = ('PLANE', 'SPHERE', 'AABB')
 
 
 def make_env_cfg(profile='source', *, play=False, smoke_fixture=None):

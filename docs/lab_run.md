@@ -51,3 +51,21 @@ RNG. Resume restores learning state, not exact simulator trajectories. A resumed
 `learn` call adds the configured update count, matching the source runner API.
 
 No memory probe or launch was performed during stages 1–7 on this laptop.
+
+## Stage 8 status (native terrain)
+
+Measured on the lab RTX 2080 Ti at 1024 envs (`scripts/lab_probe.py probe --micro-batches 4`):
+peak process VRAM 10,294 MiB, 15.9 s per iteration, 44.1 h projected for 10,000 iterations.
+Launch is on hold: 44 target patches fail on the native surface (see PROGRESS.md and
+docs/parity.md).
+
+Intended launch, once approved. Detached with setsid/nohup, since tmux is not installed on
+the lab machine:
+
+```bash
+mkdir -p logs/ame2
+RUN=lab_baseline_$(date +%Y%m%d_%H%M%S)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True setsid nohup \
+  .venv/bin/ame2-train --profile lab --device cuda:0 --micro-batches 4 \
+  --wandb-project ame2-mjlab --log-dir logs/ame2/$RUN > logs/ame2/$RUN.log 2>&1 < /dev/null &
+```

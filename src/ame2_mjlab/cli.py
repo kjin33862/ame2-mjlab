@@ -67,6 +67,10 @@ def train():
     p.add_argument('--smoke-steps', type=int, default=3)
     p.add_argument('--resume', type=Path)
     p.add_argument('--log-dir', type=Path)
+    p.add_argument('--micro-batches', type=int, default=1,
+                   help='split each PPO minibatch into N gradient-accumulation chunks (memory only)')
+    p.add_argument('--wandb-project', default=None,
+                   help='also log scalars to this W&B project (uses the existing W&B login)')
     args = p.parse_args()
     from .tasks.g1.rl_cfg import run_config, LAB_ENV_COUNT_STATUS
     run = run_config(args.profile)
@@ -86,7 +90,8 @@ def train():
     env = RslRlVecEnvWrapper(Ame2Env(make_env_cfg(args.profile), device=args.device), clip_actions=100.)
     try:
         log_dir = args.log_dir or Path('logs/ame2')/datetime.now().strftime('%Y%m%d_%H%M%S')
-        runner = TeacherRunner(env, run.to_dict(), str(log_dir), args.device)
+        runner = TeacherRunner(env, run.to_dict(), str(log_dir), args.device, wandb_project=args.wandb_project,
+                               micro_batches=args.micro_batches)
         if args.resume: runner.load(args.resume)
         runner.learn(run.max_iterations, init_at_random_ep_len=True)
     finally:

@@ -154,3 +154,143 @@ Contact capacity is 256 per environment, constraints 2048, and sensor-match
 metadata 512. Runtime capacity checks reject overflow. These are MuJoCo resource
 settings, not equivalents of PhysX's patch/stack controls, and need lab validation.
 The full 600-tile model and GPU buffers have not been profiled on this laptop.
+
+## Stage 8: native MuJoCo terrain (replaces the stage-7 mesh/flex importer)
+
+The stage-7 importer cannot run the full board on the pinned backend:
+- three climb_up tiles fail its kernel-point proof;
+- every stair_up tile fails compilation (zero-thickness centre box);
+- about 612k named pieces make MjSpec assembly quadratic (10+ h);
+- 2.58M flex triangles crash the BVH rays (`_ray_bvh` stride, CUDA 700), have no
+  broadphase, and cost about 700 MiB per env.
+
+`SourceTerrainCfg(collision="native")` (the default) rebuilds every tile from its
+**unchanged** source meshes: the same generators, per-tile seeds, family mix, 10×60
+board, spawn origins and target patches. Each mesh component is classified from its own
+vertices (`terrains/native.py`); anything unrecognised raises. `collision="legacy"` keeps
+the old importer for comparison only.
+
+| Source shape | Native representation | Families |
+|---|---|---|
+| Rigid box (8 vertices, any orientation) | box geom, exact up to the 0.05 mm seam overlap | stairs, consecutive, gap, pallets, beam, borders, climb ground/plateau, stones borders/floor, pit, peak, test_2 |
+| Zero-thickness box (stair_up centre platform) | 5 cm thick box whose top is the source plane | stair_up |
+| Subdivided box with perturbed top (climb walls, stones platform) | oriented box up to the lowest top vertex, plus a rotated hfield cap on the source's 9×9 (5×5) subdivision grid | climb_up, climb_down, stones |
+| Open source heightfield (int16 grid, 0.1 m, with slope-threshold vertical faces) | hfield resampled from the source surface at **0.05 m** | rough, boxes, obstacles |
+| Stone field (sheared 8-vertex prisms, sunk/raised stones) | one hfield per tile resampled from the source stone surface at **0.025 m**; gaps without a source floor become a pit 0.5 m below the lowest stone top | stones |
+
+Why stones are an hfield: the pinned MuJoCo-Warp `put_model` enumerates
+`np.triu_indices(ngeom)` unconditionally (io.py), before any contype/conaffinity or
+weld-body filtering. No option avoids it. With exact stone meshes or boxes the board
+has about 67.6k geoms, 2.29e9 pairs, and the process is killed above 50 GB of host RAM.
+The native board has 9,174 geoms; `put_model` peaks at about 7.4 GB of host RAM.
+
+Seams: the backend's BVH ray misses a ray lying exactly on a face shared by two geoms,
+both between adjacent tile hfields and between adjacent boxes. Tile hfields therefore
+extend 0.1 mm per side, and boxes 0.05 mm per face (overlap 0.1 mm). Measured on the GPU:
+0 misses on 298,000 rays placed exactly on internal tile seams.
+
+Heightfield cells use MuJoCo's diagonal (i,j)–(i+1,j+1), which matches the source
+triangulation. MjSpec `userdata` rows run from −y, while XML `elevation` rows run from +y;
+the builder accounts for this, and a test checks it.
+
+### Pitch and memory (RTX 2080 Ti, budget ≈ 3 GB for terrain)
+
+| HF pitch / stones pitch | put_model (GPU) | ray render context (GPU) | per-env terrain state at 1024 envs | total |
+|---|---|---|---|---|
+| 0.1 / 0.025 | 0.78 GB | 0.69 GB | ≈ 0.7 GB | ≈ 2.2 GB |
+| **0.05 / 0.025 (chosen)** | 0.78 GB | 1.31 GB | ≈ 0.7 GB | ≈ 2.8 GB |
+| 0.025 / 0.025 | 0.84 GB | 3.56 GB | ≈ 0.7 GB | ≈ 5.1 GB (over budget; 1024 envs ran out of memory) |
+
+- The per-env figure is 9.2k geoms × the measured ≈ 76 B per static geom per env.
+- Stones must be at 0.025 m, from the gap gate below.
+- 0.05 m is the finest heightfield pitch within budget.
+
+### Measured height error, native vs source (full board, GPU rays)
+
+Vertical rays at 20,000 random points per tile on all 600 tiles. Source heights come from
+the source meshes; native heights come from the backend's BVH rays on the compiled board.
+"Mismatch" means only one of the two has a surface.
+
+| Family | Tiles | Max (m) | Mean (m) | p99 (m) | p99.9 (m) | > 2 cm | Mismatch |
+|---|---|---|---|---|---|---|---|
+| rough | 30 | 0.600 | 0.0033 | 0.073 | 0.220 | 4.79% | 0 |
+| stair_down | 30 | 1.273 | 0.0001 | 0.000 | 0.000 | 0.00% | 0.003% |
+| stair_up | 30 | 0.729 | 0.0001 | 0.000 | 0.000 | 0.00% | 0.004% |
+| boxes | 30 | 0.388 | 0.0012 | 0.048 | 0.161 | 1.34% | 0.009% |
+| obstacles | 30 | 2.984 | 0.0122 | 0.482 | 1.464 | 2.23% | 0.689% |
+| climb_up | 120 | 0.913 | 0.0008 | 0.009 | 0.109 | 0.39% | 0 |
+| climb_down | 30 | 0.947 | 0.0013 | 0.010 | 0.410 | 0.52% | 0 |
+| consecutive | 30 | 0.854 | 0.0005 | 0.000 | 0.165 | 0.12% | 0 |
+| gap | 30 | 0.975 | 0.0001 | 0.000 | 0.000 | 0.00% | 0.001% |
+| pallets | 30 | 1.487 | 0.0001 | 0.000 | 0.006 | 0.05% | 0.007% |
+| beam | 30 | 1.497 | 0.0001 | 0.000 | 0.000 | 0.01% | 0.001% |
+| stones | 180 | 4.464 | 0.0220 | 0.829 | 2.054 | 4.60% | 11.5% |
+
+Reading the table:
+- **Maxima of 0.4–1.5 m on box families** are single samples landing exactly on vertical
+  faces, where the 0.05 mm overlap or a sub-millimetre edge offset counts as the full step
+  height.
+- **climb_up / climb_down:** the source perturbs wall-top vertices along world z, which on
+  a tilted wall also shifts them a few mm sideways in the wall frame; a vertical edge then
+  moves by ≤ 1 cm.
+- **rough / boxes / obstacles:** the source's slope-threshold correction makes vertical
+  faces, including a cliff of up to 0.54 m at the flat 0.25 m tile border. The hfield
+  turns these into ramps 0.05 m wide.
+- **stones:** the 11.5% mismatch is the source's open void under gaps on floor-less tiles,
+  which becomes a pit bottom.
+
+### Stones gap gate (hardest level, 18 tiles, 8,313 neighbouring-stone pairs)
+
+Free gap at the lower stone's top height, source vs native. Narrowing = source − native.
+The source gap at the top averages 23.1 cm (min 2.7 cm).
+
+| Stones pitch | Worst narrowing | p99 | Mean | Gaps closed |
+|---|---|---|---|---|
+| **0.025 m** | **0.85 cm** (next to raised stones) | −0.20 cm | −2.18 cm (native wider) | 0 |
+| 0.05 m | 4.40 cm | −0.40 cm | −4.53 cm | 10 |
+
+At 2, 5 and 10 cm below the top, the 0.025 m worst case stays ≤ 0.90 cm.
+
+### Target patches on the native surface
+
+All 18,000 source patches were re-checked with the source rule: a 10-point ring at the
+family radius, all hits finite, max − min ≤ the family's `max_height_diff`.
+- **44 fail: 35 stones and 9 obstacles (0.24%).**
+- In every case one ring point lies within one pitch of a vertical step of 0.3–3 m: a stone
+  edge next to a gap, or an obstacle wall. The hfield ramp or pit puts that point
+  0.3–2.9 m away from the source height.
+- The patch centres themselves stay on the same surface as in the source.
+- Not resolved: replacing these goals would change targets (see the stage 8 launch report).
+
+### Simulator setting: broadphase
+
+With about 300k robot–terrain pairs, the backend auto-selects `SAP_SEGMENTED`, which sorts
+every geom in every world each substep. The env instead sets `opt.broadphase = NXN`
+(precomputed pair list) and `broadphase_filter = PLANE|SPHERE|AABB` after `put_model`
+(`Ame2EnvCfg.ame2_broadphase`); no library code is changed.
+- At 1024 envs: collision 0.105–0.156 s → 0.014 s per call, env step about 0.6 s →
+  0.14–0.19 s.
+- `SAP_TILE` cannot load its kernel at this geom count.
+- Contact-set equivalence with the default on an identical state is checked by
+  `scripts/lab_probe.py --checks`.
+
+### Memory: PPO minibatch gradient accumulation (implementation only)
+
+At 1024 envs a full PPO minibatch is 6,144 samples, each passing 390 map cells through the
+actor encoder. Its forward/backward does not fit beside the simulator on 11 GB (the probe
+ran out of memory in the update).
+
+`TeacherRunner(micro_batches=N)` / `--micro-batches N` keeps every PPO setting unchanged:
+the same minibatch count and size, epochs, clipping, KL schedule and value-loss renorm.
+Only the way each minibatch's gradient is computed changes:
+- the minibatch-wide KL (adaptive LR) and value loss (renorm factor) are computed first, in
+  no-grad chunks;
+- each chunk then back-propagates its share of the minibatch-mean loss;
+- clipping and the Adam step act on the accumulated gradient.
+
+`tests/test_ppo.py::MicroBatchEquivalenceTest` checks that the accumulated gradient equals
+the unchunked one to within 1e-4 of each tensor's scale (fp32 summation order), with and
+without renorm, and that the learning rate and losses match.
+
+The chunked path builds the action distribution without drawing the unused sample that
+the unchunked path draws. The CUDA RNG stream therefore differs; the gradients do not.

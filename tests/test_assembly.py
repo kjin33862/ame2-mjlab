@@ -2,6 +2,7 @@ import contextlib
 import io
 import unittest
 from types import SimpleNamespace as NS
+import mujoco
 import torch
 import warp as wp
 wp.config.kernel_cache_dir = '/tmp/ame2-warp'
@@ -106,15 +107,18 @@ class EnvironmentSmokeTest(unittest.TestCase):
 
 
 class HeightfieldEnvironmentSmokeTest(unittest.TestCase):
-    def test_open_source_heightfield_reset_and_step(self):
+    def test_source_heightfield_as_native_hfield_reset_and_step(self):
         cfg = make_env_cfg('lab', smoke_fixture='rough'); cfg.scene.num_envs = 1
         with contextlib.redirect_stdout(io.StringIO()):
             env = Ame2Env(cfg, device='cpu')
             try:
                 obs, _ = env.reset()
-                self.assertGreater(env.sim.mj_model.nflex, 0)
-                self.assertTrue(env.sim.mj_model.flex_rigid.all())
-                self.assertTrue((env.sim.mj_model.flex_radius == 0.).all())
+                # Native terrain: the open source heightfield becomes an hfield (no flexes).
+                m = env.sim.mj_model
+                self.assertEqual(m.nflex, 0)
+                self.assertGreater(m.nhfield, 0)
+                terrain = m.geom_bodyid == m.body('terrain').id
+                self.assertTrue((m.geom_type[terrain] == mujoco.mjtGeom.mjGEOM_HFIELD).any())
                 self.assertEqual(env.sim.mj_model.nv, 35)  # No terrain DoFs.
                 for _ in range(2):
                     obs, reward, _, _, extras = env.step(torch.zeros(1, 29))

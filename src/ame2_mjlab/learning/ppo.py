@@ -61,6 +61,10 @@ class PPO:
         self.completed_updates = 0
         self.optimizer = torch.optim.Adam(chain(actor.parameters(), critic.parameters()), lr=self.learning_rate)
         self.pending = None
+        # Runtime memory option, not a PPO setting: each minibatch's gradient is accumulated
+        # over this many chunks. The gradient equals the unchunked one (up to fp32 summation
+        # order): minibatch-wide KL and value-loss renorm are computed first, in no-grad chunks.
+        self.micro_batches = 1
 
     @torch.no_grad()
     def act(self, obs):
@@ -83,6 +87,9 @@ class PPO:
         cfg = self.cfg
         metrics = dict(value=0., surrogate=0., entropy=0.)
         for batch in self.storage.batches(cfg.num_mini_batches, cfg.num_learning_epochs):
+            if self.micro_batches > 1:
+                self._update_chunked(batch, metrics)
+                continue
             # The actor sees the original batch only. Only the critic is doubled.
             original = batch.observations['critic']
             critic_obs = TensorDict({'critic': torch.cat((original, self.reflection(original)), 0)},
@@ -115,6 +122,63 @@ class PPO:
         self.completed_updates += 1
         self.entropy_coef = max(cfg.min_ent_coef, self.entropy_coef*cfg.ent_coef_decay)
         return {k: v/(cfg.num_learning_epochs*cfg.num_mini_batches) for k, v in metrics.items()}
+
+    def _critic_terms(self, batch, idx):
+        """Unreduced clipped value-loss elements for the original+mirrored rows idx."""
+        original = batch.observations['critic'][idx]
+        critic_obs = TensorDict({'critic': torch.cat((original, self.reflection(original)), 0)},
+                                batch_size=[len(original)*2], device=original.device)
+        values = self.critic(critic_obs)
+        old_values = batch.values[idx].repeat(2, 1)
+        returns = batch.returns[idx].repeat(2, 1)
+        clipped = old_values+(values-old_values).clamp(-self.cfg.clip_param, self.cfg.clip_param)
+        return torch.maximum((values-returns).square(), (clipped-returns).square())
+
+    def _update_chunked(self, batch, metrics):
+        """Same loss/gradient as one minibatch step, accumulated over self.micro_batches chunks."""
+        cfg = self.cfg
+        n = len(batch.actions)
+        chunks = torch.arange(n, device=batch.actions.device).tensor_split(self.micro_batches)
+        # Pass 1 (no grad): minibatch-wide KL for the adaptive LR and the value loss for renorm.
+        with torch.no_grad():
+            kl_sum, value_sum, value_count = 0., 0., 0
+            for idx in chunks:
+                old = tuple(v[idx] for v in batch.old_params)
+                self._actor_distribution(batch.observations[idx])
+                kl_sum += self.actor.get_kl_divergence(old, self.actor.output_distribution_params).sum().item()
+                terms = self._critic_terms(batch, idx)
+                value_sum += terms.sum().item(); value_count += terms.numel()
+            kl = kl_sum/n
+            self.learning_rate = adaptive_lr(self.learning_rate, kl, cfg.desired_kl)
+            for group in self.optimizer.param_groups:
+                group['lr'] = self.learning_rate
+            full_value = value_sum/value_count
+            scale = cfg.renorm_max_value_loss/full_value if full_value > cfg.renorm_max_value_loss else 1.
+        # Pass 2: accumulate each chunk's share of the minibatch-mean loss.
+        self.optimizer.zero_grad()
+        surrogate_sum = entropy_sum = 0.
+        for idx in chunks:
+            self._actor_distribution(batch.observations[idx])
+            log_prob = self.actor.get_output_log_prob(batch.actions[idx])
+            ratio = torch.exp(log_prob-batch.old_log_prob[idx].squeeze(-1))
+            advantage = batch.advantages[idx].squeeze(-1)
+            surrogate = torch.maximum(-advantage*ratio, -advantage*ratio.clamp(1-cfg.clip_param, 1+cfg.clip_param)).sum()
+            value = self._critic_terms(batch, idx).sum()*scale
+            entropy = self.actor.output_entropy.sum()
+            loss = surrogate/n+cfg.value_loss_coef*value/value_count-self.entropy_coef*entropy/n
+            loss.backward()
+            surrogate_sum += surrogate.item(); entropy_sum += entropy.item()
+        torch.nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
+        torch.nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
+        self.optimizer.step()
+        metrics['value'] += full_value*scale
+        metrics['surrogate'] += surrogate_sum/n
+        metrics['entropy'] += entropy_sum/n
+
+    def _actor_distribution(self, obs):
+        """Actor forward that builds the action distribution without drawing a sample."""
+        mean = self.actor(obs, stochastic_output=False)
+        self.actor._update_distribution(mean)
 
     def state_dict(self):
         return dict(actor=self.actor.state_dict(), critic=self.critic.state_dict(), optimizer=self.optimizer.state_dict(),

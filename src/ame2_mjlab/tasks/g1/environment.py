@@ -35,6 +35,19 @@ class Ame2Env(base.ManagerBasedRlEnv):
         self._manual_reset_pending = torch.zeros(self.cfg.scene.num_envs, dtype=torch.bool, device=device)
         self.scene = SourceScene(self.cfg.scene, device=device)
         self.sim = Simulation(num_envs=self.scene.num_envs, cfg=self.cfg.sim, spec=self.scene.spec, variant_info=self.scene.collect_variant_info(), device=device)
+        # Simulator setting (no change to contacts): the board's ~9k static terrain geoms push the
+        # backend's automatic choice to SAP_SEGMENTED, which sorts every geom in every world each
+        # substep. NXN tests only the precomputed robot-terrain/self pairs; the AABB filter is a
+        # conservative bound test like the default OBB one. Equivalence is checked in
+        # scripts/check_native_board.py; see docs/parity.md.
+        if self.cfg.ame2_broadphase is not None:
+            from mujoco_warp._src.types import BroadphaseType, BroadphaseFilter
+            opt = self.sim.wp_model.opt
+            opt.broadphase = BroadphaseType[self.cfg.ame2_broadphase]
+            opt.broadphase_filter = BroadphaseFilter(0)
+            for name in self.cfg.ame2_broadphase_filter:
+                opt.broadphase_filter |= BroadphaseFilter[name]
+            self.sim.create_graph()
         # The pinned G1 has no passive joint/tendon springs. Static triangle
         # surfaces have no elastic dynamics either. Skipping the zero spring
         # contribution avoids the backend's static-flex elasticity array bug.
