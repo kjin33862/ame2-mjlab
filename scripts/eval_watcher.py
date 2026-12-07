@@ -1,0 +1,242 @@
+"""CPU evaluation watcher for a lab training run (logging only; never touches training).
+
+At each new checkpoint (model_<it>.pt) in the run's log dir, the policy is evaluated on a
+fixed eval board on the CPU and the results go to a separate W&B run in the training run's
+group (`<run>_eval`, same project):
+
+- board: the families stair_up, stair_down, stones, gap, climb_up, rough, one column each,
+  10 difficulty rows as in training; evaluated tiles: mid (row 5) and hardest (row 9);
+- same physics/terrain settings as training (native terrain, stones as exact boxes with the
+  static pair table, shared scan BVH, raised hfield contact cap, timestep, decimation);
+  play-mode observations (no corruption/noise schedules, no drift, no action delay, no
+  startup randomization) and deterministic actions; the terrain curriculum is off so
+  every env stays on its tile;
+- per tile --per-tile envs, one 16 s episode each. Per family and per tile:
+  success rate (at the end of the episode the goal is within 0.5 m and 0.5 rad, the
+  source's at-goal test), final goal distance, fall rate (early_gravity, early_hip_acc or
+  early_illegal_contact), and termination counts;
+- one short video per tile (the first env of the tile, camera tracking the pelvis),
+  rendered with OSMesa on the CPU.
+
+Throttle: the training log's iteration rate is measured while idle; if it drops by more
+than 5 % while evaluating, the evaluation pauses (sleeps) between chunks of steps.
+
+  MUJOCO_GL=osmesa CUDA_VISIBLE_DEVICES= nice -n 10 .venv/bin/python scripts/eval_watcher.py \\
+      --run-dir logs/ame2/<run> --train-log logs/ame2/<run>.log --stones box
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import time
+
+import numpy as np
+
+FAMILIES = ('stair_up', 'stair_down', 'stones', 'gap', 'climb_up', 'rough')
+ROWS = {'mid': 5, 'hardest': 9}
+FALL = ('early_gravity', 'early_hip_acc', 'early_illegal_contact')
+
+
+class TrainingRate:
+    """Iterations per second of the training run, from its log (lines 'iteration N ...')."""
+
+    def __init__(self, path):
+        self.path = pathlib.Path(path)
+        self.samples = []
+
+    def count(self):
+        try:
+            with open(self.path, 'rb') as f:
+                f.seek(max(0, os.path.getsize(self.path)-20000))
+                tail = f.read().decode(errors='ignore')
+            its = [int(m) for m in re.findall(r'^iteration (\d+) ', tail, re.M)]
+            return its[-1] if its else 0
+        except OSError:
+            return 0
+
+    def sample(self):
+        self.samples.append((time.time(), self.count()))
+        self.samples = self.samples[-200:]
+
+    def rate(self, since):
+        pts = [(t, n) for t, n in self.samples if t >= since]
+        if len(pts) < 2 or pts[-1][1] == pts[0][1]:
+            return None
+        return (pts[-1][1]-pts[0][1])/(pts[-1][0]-pts[0][0])
+
+
+def build_env(args):
+    import torch
+    from ame2_mjlab.cli import set_stones
+    from ame2_mjlab.tasks.g1.env_cfg import make_env_cfg
+    from ame2_mjlab.tasks.g1.environment import Ame2Env
+    from copy import deepcopy
+    cfg = make_env_cfg('lab', play=True)
+    set_stones(cfg, args.stones)
+    from ame2_mjlab.terrains.config import AME2_TERRAINS_CFG_G1
+    board = deepcopy(AME2_TERRAINS_CFG_G1)
+    subs = {k: board.sub_terrains[k] for k in FAMILIES}
+    for s in subs.values():
+        s.proportion = 1.
+    board.sub_terrains = subs
+    board.num_rows, board.num_cols = 10, len(FAMILIES)
+    cfg.scene.terrain.source_cfg = board
+    cfg.curriculum = {}
+    tiles = [(fam, name, row, col) for col, fam in enumerate(FAMILIES) for name, row in ROWS.items()]
+    cfg.scene.num_envs = len(tiles)*args.per_tile
+    cfg.seed = 0
+    env = Ame2Env(cfg, device='cpu')
+    terrain = env.scene.terrain
+    assert tuple(terrain.column_names) == FAMILIES, terrain.column_names
+    levels = torch.tensor([row for _, _, row, _ in tiles for _ in range(args.per_tile)])
+    types = torch.tensor([col for _, _, _, col in tiles for _ in range(args.per_tile)])
+    terrain.terrain_levels[:] = levels
+    terrain.terrain_types[:] = types
+    terrain.env_origins[:] = terrain.terrain_origins[levels, types]
+    return env, tiles
+
+
+def evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
+    import torch
+    import mujoco
+    import imageio.v2 as imageio
+    from ame2_mjlab.tasks.g1.rl_cfg import run_config
+    from ame2_mjlab.learning.runner import TeacherRunner
+    from ame2_mjlab.mdp.terminations import TERMINATION_NAMES
+    from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
+    wrapped = RslRlVecEnvWrapper(env, clip_actions=100.)
+    runner = TeacherRunner(wrapped, run_config('lab').to_dict(), device='cpu')
+    runner.load(checkpoint)
+    policy = runner.get_inference_policy()
+    n = env.num_envs
+    obs, _ = wrapped.reset()
+    done_once = torch.zeros(n, dtype=torch.bool)
+    final_d = torch.full((n,), float('nan')); final_h = torch.full((n,), float('nan'))
+    reason = ['']*n
+    video_envs = [k*args.per_tile for k in range(len(tiles))]
+    m = env.sim.mj_model
+    m.vis.global_.offwidth, m.vis.global_.offheight = 640, 480
+    renderer = mujoco.Renderer(m, 240, 320)
+    mjd = mujoco.MjData(m)
+    pelvis = m.body('robot/pelvis').id
+    cam = mujoco.MjvCamera(); cam.distance, cam.elevation, cam.azimuth = 3., -20., 135.
+    frames = {e: [] for e in video_envs}
+    steps = int(env.max_episode_length)+2
+    t_eval = time.time(); paused = 0.
+    with torch.inference_mode():
+        for t in range(steps):
+            cmd = env.command_manager.get_command('base_pose')
+            dist, head = cmd[:, :2].norm(dim=1), cmd[:, 3].abs()
+            obs, _, dones, extras = wrapped.step(policy(obs))
+            flags = env.termination_manager
+            for e in torch.nonzero(dones.bool() & ~done_once).flatten().tolist():
+                done_once[e] = True
+                final_d[e], final_h[e] = dist[e], head[e]
+                terms = [k for k in TERMINATION_NAMES if bool(flags.get_term(k)[e])]
+                reason[e] = terms[0] if terms else 'unknown'
+            if t % 2 == 0:
+                q = torch.as_tensor(env.sim.data.qpos)
+                for e in video_envs:
+                    if done_once[e] or len(frames[e]) >= args.video_frames:
+                        continue
+                    mjd.qpos[:] = q[e].numpy()
+                    mujoco.mj_forward(m, mjd)
+                    cam.lookat[:] = mjd.xpos[pelvis]
+                    renderer.update_scene(mjd, cam)
+                    frames[e].append(renderer.render().copy())
+            if done_once.all():
+                break
+            if t % 50 == 49:
+                rate.sample()
+                now = rate.rate(time.time()-300)
+                if baseline and now is not None and now < .95*baseline:
+                    time.sleep(args.pause_s); paused += args.pause_s
+    rows, per_tile = {}, []
+    for k, (fam, name, row, col) in enumerate(tiles):
+        ids = list(range(k*args.per_tile, (k+1)*args.per_tile))
+        d = final_d[ids]; h = final_h[ids]
+        succ = ((d < .5) & (h < .5)).float()
+        fall = torch.tensor([reason[i] in FALL for i in ids]).float()
+        counts = {r: sum(reason[i] == r for i in ids) for r in TERMINATION_NAMES}
+        per_tile.append(dict(family=fam, tile=name, row=row, success=float(succ.mean()), final_distance=float(d.nanmean()),
+                             fall=float(fall.mean()), terminations=counts))
+        f = rows.setdefault(fam, dict(success=[], final_distance=[], fall=[]))
+        f['success'] += succ.tolist(); f['final_distance'] += d.tolist(); f['fall'] += fall.tolist()
+    videos = {}
+    for k, e in enumerate(video_envs):
+        fam, name = tiles[k][0], tiles[k][1]
+        if frames[e]:
+            path = out_dir/f'{pathlib.Path(checkpoint).stem}_{fam}_{name}.mp4'
+            imageio.mimsave(path, frames[e], fps=25, macro_block_size=1)
+            videos[f'{fam}/{name}'] = str(path)
+    summary = {fam: {k: float(np.nanmean(v)) for k, v in vals.items()} for fam, vals in rows.items()}
+    return dict(checkpoint=str(checkpoint), per_family=summary, per_tile=per_tile, videos=videos,
+                eval_s=time.time()-t_eval, paused_s=paused)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--run-dir', required=True)
+    ap.add_argument('--train-log', required=True)
+    ap.add_argument('--stones', default='box', choices=('hfield', 'box', 'mesh'))
+    ap.add_argument('--per-tile', type=int, default=8)
+    ap.add_argument('--video-frames', type=int, default=200)       # 8 s at 25 fps
+    ap.add_argument('--poll-s', type=float, default=60.)
+    ap.add_argument('--pause-s', type=float, default=30.)
+    ap.add_argument('--wandb-project', default='ame2-mjlab')
+    ap.add_argument('--once', default=None, help='evaluate this checkpoint once and exit (test)')
+    args = ap.parse_args()
+    import torch
+    torch.set_num_threads(4)
+    from ame2_mjlab.cli import configure_cache
+    configure_cache()
+    run_dir = pathlib.Path(args.run_dir)
+    out_dir = run_dir/'eval'; out_dir.mkdir(parents=True, exist_ok=True)
+    done_file = out_dir/'evaluated.json'
+    evaluated = json.loads(done_file.read_text()) if done_file.exists() else []
+    rate = TrainingRate(args.train_log)
+    env, tiles = build_env(args)
+    wb = None
+    if args.wandb_project and not args.once:
+        import wandb
+        wb = wandb.init(project=args.wandb_project, name=f'{run_dir.name}_eval', group=run_dir.name,
+                        job_type='eval', dir=str(out_dir), resume='allow',
+                        config=dict(families=FAMILIES, rows=ROWS, per_tile=args.per_tile, stones=args.stones))
+    print('eval watcher ready', run_dir, flush=True)
+    while True:
+        if args.once:
+            pending = [pathlib.Path(args.once)]
+        else:
+            ckpts = sorted(run_dir.glob('model_*.pt'), key=lambda p: int(p.stem.split('_')[1]))
+            pending = [p for p in ckpts if p.name not in evaluated]
+        if not pending:
+            rate.sample(); time.sleep(args.poll_s); continue
+        ckpt = pending[0]
+        time.sleep(5)                                    # let the save finish
+        baseline = rate.rate(time.time()-900)
+        res = evaluate(env, tiles, ckpt, args, rate, baseline, out_dir)
+        it = int(ckpt.stem.split('_')[1])
+        print('EVAL', it, json.dumps({k: v for k, v in res.items() if k != 'per_tile'}), flush=True)
+        with open(out_dir/'results.jsonl', 'a') as f:
+            f.write(json.dumps(dict(iteration=it, **res))+'\n')
+        if args.once:
+            return
+        if wb is not None:
+            import wandb
+            log = {'eval/iteration': it, 'eval/eval_s': res['eval_s'], 'eval/paused_s': res['paused_s']}
+            for fam, vals in res['per_family'].items():
+                for k, v in vals.items():
+                    log[f'eval/{fam}/{k}'] = v
+            for t in res['per_tile']:
+                for k in ('success', 'final_distance', 'fall'):
+                    log[f'eval_tile/{t["family"]}_{t["tile"]}/{k}'] = t[k]
+            for key, path in res['videos'].items():
+                log[f'video/{key}'] = wandb.Video(path, format='mp4')
+            wb.log(log, step=it)
+        evaluated.append(ckpt.name)
+        done_file.write_text(json.dumps(evaluated))
+
+
+if __name__ == '__main__':
+    main()

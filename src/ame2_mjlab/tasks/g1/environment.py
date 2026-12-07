@@ -70,6 +70,7 @@ class Ame2Env(base.ManagerBasedRlEnv):
         if self.sim.mj_model.nflex and not self.sim.mj_model.flex_rigid.all():
             raise ValueError('Terrain triangle surfaces must be rigid/static')
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
+        self._ame2_shared_scan()
         if self.scene.sensor_context is not None:
             self.sim.set_sensor_context(self.scene.sensor_context)
         print_info('')
@@ -162,6 +163,28 @@ class Ame2Env(base.ManagerBasedRlEnv):
         super()._reset_idx(env_ids)
         if not self._ame2_in_step:
             self._ame2_state_cache = None
+
+    def _ame2_shared_scan(self):
+        """Height scanners on the shared static terrain BVH: cast in the sim's sense step,
+        at the same point as the backend's sensor context (sensors/shared_rays.py)."""
+        from ame2_mjlab.sensors.height_scan import HeightScanSensor
+        scans = [s for s in self.scene.sensors.values()
+                 if isinstance(s, HeightScanSensor) and not s.requires_sensor_context]
+        self._ame2_scans = scans
+        if not scans:
+            return
+        from ame2_mjlab.sensors.shared_rays import SharedTerrainRays
+        groups = {g for s in scans for g in s.cfg.include_geom_groups}
+        self._ame2_rays = SharedTerrainRays(self.sim.mj_model, self.sim.wp_model, self.sim.wp_device, groups)
+        backend_sense = self.sim.sense
+
+        def sense():
+            backend_sense()
+            for s in scans:
+                s.prepare_rays()
+                self._ame2_rays.cast(s)
+                s.postprocess_rays()
+        self.sim.sense = sense
 
     def step(self, action):
         self._ame2_phase = 'ending'

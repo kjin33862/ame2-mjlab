@@ -146,7 +146,11 @@ class EnvProbe:
 
     def __init__(self, env):
         terrain = env.scene.terrain
-        self.map = SurfaceMap(terrain, env.device)
+        # The maps and lookups live on the CPU (≈0.25 GB of VRAM otherwise); the env step
+        # already synchronizes with the host every step, so only ~0.5 MB moves per step.
+        self.out_device = env.device
+        dev = 'cpu'
+        self.map = SurfaceMap(terrain, dev)
         robot = env.scene['robot']
         m = env.sim.mj_model
         robot_geoms = [int(g) for g in torch.as_tensor(robot.indexing.geom_ids).tolist()]
@@ -154,9 +158,9 @@ class EnvProbe:
         if not geoms:
             raise RuntimeError('robot collision geoms not found')
         self.geom_ids = torch.tensor(geoms, device=env.device)
-        self.geom_rbound = torch.tensor(m.geom_rbound[geoms], device=env.device, dtype=torch.float32)
+        self.geom_rbound = torch.tensor(m.geom_rbound[geoms], device=dev, dtype=torch.float32)
         k = int(np.ceil(m.geom_rbound[geoms].max()/self.map.pitch))
-        o = torch.arange(-k, k+1, device=env.device)
+        o = torch.arange(-k, k+1, device=dev)
         self.offsets = torch.stack(torch.meshgrid(o, o, indexing='ij'), -1).reshape(-1, 2)        # (K, 2)
         cell_reach = self.offsets.float().norm(dim=-1)*self.map.pitch                             # (K,)
         self.in_footprint = cell_reach[None] <= self.geom_rbound[:, None]+self.map.pitch/2         # (G, K)
@@ -164,20 +168,20 @@ class EnvProbe:
         # prisms per surface-map cell: two triangles per hfield cell; stones use their own pitch
         fam = terrain.column_names
         pitch = torch.tensor([(cfg.stones_pitch if cfg.stones == 'hfield' else float('inf')) if f == 'stones' else cfg.hfield_pitch
-                              for f in fam], device=env.device)          # exact stone geoms: no prisms
+                              for f in fam], device=dev)          # exact stone geoms: no prisms
         self.prisms_per_cell = 2*(self.map.pitch/pitch)**2                                          # per column
-        self.env_column = terrain.terrain_types
+        self.env_column = terrain.terrain_types.to(dev)
         self.data = env.sim.data
         self.robot = robot
         self.keep_state = False          # diagnosis scripts: also return pre-reset qpos and body positions
 
     @torch.no_grad()
     def __call__(self):
-        pos = self.robot.data.body_link_pos_w                                    # (N, B, 3) robot bodies
+        pos = self.robot.data.body_link_pos_w.to('cpu', torch.float32)           # (N, B, 3) robot bodies
         below = self.map.depth_in_solid(pos)                                     # (N, B)
         tunnel = (below > TUNNEL_TOL).any(-1)
         # contact-cap load estimate per env (max over geoms)
-        gpos = self.data.geom_xpos[:, self.geom_ids]                             # (N, G, 3)
+        gpos = self.data.geom_xpos[:, self.geom_ids].to('cpu', torch.float32)    # (N, G, 3)
         i, j, inside = self.map.index(gpos[..., :2])
         ii = (i[..., None]+self.offsets[:, 0]).clamp(0, self.map.raw.shape[0]-1)
         jj = (j[..., None]+self.offsets[:, 1]).clamp(0, self.map.raw.shape[1]-1)
@@ -185,9 +189,10 @@ class EnvProbe:
         lowest_point = (gpos[..., 2]-self.geom_rbound)[..., None]
         cells = ((h >= lowest_point) & self.in_footprint[None] & inside[..., None]).sum(-1).float()
         load = (cells*self.prisms_per_cell[self.env_column][:, None]).amax(-1)
-        out = dict(tunnel=tunnel, tunnel_depth=below.amax(-1), cap_load=load)
+        dev = self.out_device
+        out = dict(tunnel=tunnel.to(dev), tunnel_depth=below.amax(-1).to(dev), cap_load=load.to(dev))
         if self.keep_state:
-            out.update(qpos=torch.as_tensor(self.data.qpos).clone(), body_pos=pos.clone())
+            out.update(qpos=torch.as_tensor(self.data.qpos).clone(), body_pos=pos.to(dev))
         return out
 
 

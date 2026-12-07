@@ -4,7 +4,7 @@
 """Source ij ray association, body/drift height reference and missing-hit rules."""
 from dataclasses import dataclass, field
 import torch
-from mjlab.sensor.raycast_sensor import GridPatternCfg, RayCastSensor, RayCastSensorCfg
+from mjlab.sensor.raycast_sensor import GridPatternCfg, RayCastData, RayCastSensor, RayCastSensorCfg
 
 
 def grid_coordinates(device='cpu'):
@@ -28,9 +28,23 @@ class SourceGridPattern(GridPatternCfg):
 
 
 class HeightScanSensor(RayCastSensor):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        # Shared static terrain BVH (sensors/shared_rays.py): no per-world render context;
+        # the env casts these rays in its sense step instead.
+        self.requires_sensor_context = not cfg.shared_terrain_bvh
+
     def initialize(self, mj_model, model, data, device):
         super().initialize(mj_model, model, data, device)
         self.drift = torch.zeros_like(self._pos_w)
+
+    def _compute_data(self):
+        if self.requires_sensor_context:
+            return super()._compute_data()
+        # shared BVH: same outputs as the base class, without its sensor-context check
+        return RayCastData(distances=self._distances, normals_w=self._normals_w, hit_pos_w=self._hit_pos_w,
+                           pos_w=self._pos_w, quat_w=self._quat_w, frame_pos_w=self._frame_pos_w,
+                           frame_quat_w=self._frame_quat_w)
 
     def reset(self, env_ids=None):
         super().reset(env_ids)
@@ -80,6 +94,7 @@ class HeightScanSensorCfg(RayCastSensorCfg):
     max_distance: float = 1e6
     include_geom_groups: tuple[int, ...] = (0,)
     drift_range: tuple[float, float] = (-.04, .04)
+    shared_terrain_bvh: bool = True    # one static terrain BVH for all envs, as the source's RayCaster
 
     def build(self):
         return HeightScanSensor(self)

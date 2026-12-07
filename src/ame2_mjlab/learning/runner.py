@@ -74,7 +74,9 @@ class TeacherRunner:
             if self.wandb_project and self.wandb_run is None:
                 # Scalars only (no media). Credentials come from the user's W&B login; never printed here.
                 import wandb
+                # group = run name, so the CPU eval watcher's run sits in the same W&B group
                 self.wandb_run = wandb.init(project=self.wandb_project, name=self.log_dir.name, dir=str(self.log_dir),
+                                            group=self.log_dir.name,
                                             config=dict(config=self.cfg, **self.metadata), resume='allow')
         self.alg.actor.train(); self.alg.critic.train()
         obs = self.env.get_observations().to(self.device)

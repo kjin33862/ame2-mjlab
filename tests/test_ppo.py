@@ -186,7 +186,7 @@ class PpoTest(unittest.TestCase):
 class MicroBatchEquivalenceTest(unittest.TestCase):
     """Gradient accumulation over micro-batches must reproduce the minibatch update."""
 
-    def _pair(self, **cfg):
+    def _pair(self, chunks=3, **cfg):
         from ame2_mjlab.learning.models import build_models
         torch.manual_seed(0)
         actor, critic = build_models(516, 'cpu')
@@ -196,7 +196,7 @@ class MicroBatchEquivalenceTest(unittest.TestCase):
                   replace(PPOCfg(), num_learning_epochs=2, num_mini_batches=2, **cfg))
         fill(alg)
         other = copy.deepcopy(alg)
-        other.micro_batches = 3
+        other.micro_batches = chunks
         return alg, other
 
     @staticmethod
@@ -210,8 +210,8 @@ class MicroBatchEquivalenceTest(unittest.TestCase):
         alg.optimizer.step = record
         return captured
 
-    def _check(self, **cfg):
-        a, b = self._pair(**cfg)
+    def _check(self, chunks=3, **cfg):
+        a, b = self._pair(chunks, **cfg)
         ga, gb = self._first_step_grads(a), self._first_step_grads(b)
         torch.manual_seed(7); ma = a.update()
         torch.manual_seed(7); mb = b.update()
@@ -225,6 +225,11 @@ class MicroBatchEquivalenceTest(unittest.TestCase):
 
     def test_chunked_update_matches_minibatch_update(self):
         self._check()
+
+    def test_sixteen_chunks_match_minibatch_update(self):
+        """The lab launch uses 16 micro-batches (memory only)."""
+        self._check(16)
+        self._check(16, renorm_max_value_loss=1e-6)
 
     def test_chunked_update_matches_with_value_loss_renorm(self):
         self._check(renorm_max_value_loss=1e-6)
