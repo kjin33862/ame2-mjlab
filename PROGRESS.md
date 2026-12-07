@@ -219,3 +219,10 @@
   are recorded as measured terrain error in parity.md). Lab save interval set to 500
   (resource only; the profile test now authorizes env count, update count and save
   interval as the only differences from source).
+
+- First lab run (2026-12-06 18:54, PID 2384598) stopped by decision after about 180 iterations:
+  MuJoCo-Warp's 50-contact geom–hfield cap made falling robots sink through the 0.025 m stones
+  hfield (joint-limit and value-loss spikes). It also printed 60M warning lines (4.9 GB of log),
+  which would have filled the disk in about 11 h. Fix: runtime cap 384
+  (`ame2_mjlab.hfield_contacts`, docs/parity.md); `scripts/launch_lab.sh` filters and counts
+  overflow lines. Probe at cap 384: 0 overflow, 16.32 s/iteration (≈ 45.3 h), peak 9.6–10.5 GiB.

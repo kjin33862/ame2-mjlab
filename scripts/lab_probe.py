@@ -102,7 +102,7 @@ def contact_usage(env):
     return out
 
 
-def make_env(num_envs, device, wrap=False, pitch=None, stones=None, stones_pitch=None):
+def make_env(num_envs, device, wrap=False, pitch=None, stones=None, stones_pitch=None, hfield_max_contacts=None):
     from ame2_mjlab.tasks.g1.env_cfg import make_env_cfg
     from ame2_mjlab.tasks.g1.environment import Ame2Env
     cfg = make_env_cfg('lab')
@@ -113,6 +113,8 @@ def make_env(num_envs, device, wrap=False, pitch=None, stones=None, stones_pitch
         cfg.scene.terrain.stones = stones
     if stones_pitch is not None:
         cfg.scene.terrain.stones_pitch = stones_pitch
+    if hfield_max_contacts is not None:
+        cfg.ame2_hfield_max_contacts = hfield_max_contacts
     env = Ame2Env(cfg, device=device)
     if wrap:
         from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
@@ -143,7 +145,8 @@ def terrain(args):
     with VramSampler() as vram:
         base = vram.sample()[1]
         t = time.perf_counter()
-        env, _ = make_env(args.num_envs, args.device, pitch=args.hfield_pitch, stones=args.stones, stones_pitch=args.stones_pitch)
+        env, _ = make_env(args.num_envs, args.device, pitch=args.hfield_pitch, stones=args.stones, stones_pitch=args.stones_pitch,
+                           hfield_max_contacts=args.hfield_max_contacts)
         out['build_s'] = time.perf_counter()-t
         sync(args.device)
         out['model'] = model_stats(env)
@@ -176,7 +179,8 @@ def probe(args):
     run = run_config('lab').to_dict()
     with VramSampler() as vram:
         t = time.perf_counter()
-        env, wrapped = make_env(args.num_envs, args.device, wrap=True, pitch=args.hfield_pitch, stones=args.stones, stones_pitch=args.stones_pitch)
+        env, wrapped = make_env(args.num_envs, args.device, wrap=True, pitch=args.hfield_pitch, stones=args.stones, stones_pitch=args.stones_pitch,
+                           hfield_max_contacts=args.hfield_max_contacts)
         out['build_s'] = time.perf_counter()-t
         out['process_vram_after_env_mib'] = vram.sample()[0]
         out['model'] = model_stats(env)
@@ -334,6 +338,7 @@ def main():
     p.add_argument('--stones', choices=('mesh', 'box', 'hfield'))
     p.add_argument('--stones-pitch', type=float)
     p.add_argument('--micro-batches', type=int, default=1)
+    p.add_argument('--hfield-max-contacts', type=int)
     p.add_argument('--tag', default='')
     args = p.parse_args()
     if not 1 <= args.iterations <= 10 or not 1 <= args.steps <= 200:

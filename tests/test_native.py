@@ -109,3 +109,15 @@ class NativeTerrainTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HfieldContactCapTest(unittest.TestCase):
+    def test_cap_override_reaches_the_kernel_module(self):
+        from mujoco_warp._src import collision_convex as cc
+        from ame2_mjlab.hfield_contacts import apply_hfield_contact_cap, HFIELD_MAX_CONTACTS
+        from ame2_mjlab.tasks.g1.env_cfg import make_env_cfg
+        self.assertEqual(make_env_cfg('lab').ame2_hfield_max_contacts, HFIELD_MAX_CONTACTS)
+        apply_hfield_contact_cap(HFIELD_MAX_CONTACTS)      # idempotent once applied by an env
+        self.assertEqual(cc.MJ_MAXCONPAIR, HFIELD_MAX_CONTACTS)
+        self.assertEqual(cc.vec_maxconpair._length_, HFIELD_MAX_CONTACTS)
+        self.assertEqual(cc.mat_maxconpair._shape_, (HFIELD_MAX_CONTACTS, 3))

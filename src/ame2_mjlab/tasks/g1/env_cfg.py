@@ -24,6 +24,7 @@ from ame2_mjlab.mdp.commands import GoalCommandCfg
 from ame2_mjlab.mdp import observations, rewards, terminations, events, curriculums
 from .robot import get_robot_cfg, ACTION_SCALE
 from .rl_cfg import run_config
+from ame2_mjlab.hfield_contacts import HFIELD_MAX_CONTACTS
 
 
 @dataclass(kw_only=True)
@@ -33,6 +34,7 @@ class Ame2EnvCfg(ManagerBasedRlEnvCfg):
     ame2_pair_cfgs: dict = field(default_factory=dict)
     ame2_broadphase: str | None = 'NXN'       # simulator setting; None keeps the backend's automatic choice
     ame2_broadphase_filter: tuple = ('PLANE', 'SPHERE', 'AABB')
+    ame2_hfield_max_contacts: int | None = HFIELD_MAX_CONTACTS   # backend default 50 drops contacts (parity.md)
 
 
 def make_env_cfg(profile='source', *, play=False, smoke_fixture=None):

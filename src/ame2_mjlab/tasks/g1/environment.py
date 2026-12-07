@@ -34,6 +34,11 @@ class Ame2Env(base.ManagerBasedRlEnv):
         self.obs_buf = {}
         self._manual_reset_pending = torch.zeros(self.cfg.scene.num_envs, dtype=torch.bool, device=device)
         self.scene = SourceScene(self.cfg.scene, device=device)
+        # Physics correctness fix: raise the backend's per geom-hfield contact cap before any
+        # collision kernel is built (see ame2_mjlab.hfield_contacts and docs/parity.md).
+        if self.cfg.ame2_hfield_max_contacts:
+            from ame2_mjlab.hfield_contacts import apply_hfield_contact_cap
+            apply_hfield_contact_cap(self.cfg.ame2_hfield_max_contacts)
         self.sim = Simulation(num_envs=self.scene.num_envs, cfg=self.cfg.sim, spec=self.scene.spec, variant_info=self.scene.collect_variant_info(), device=device)
         # Simulator setting (no change to contacts): the board's ~9k static terrain geoms push the
         # backend's automatic choice to SAP_SEGMENTED, which sorts every geom in every world each

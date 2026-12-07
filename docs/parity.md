@@ -297,3 +297,61 @@ without renorm, and that the learning rate and losses match.
 
 The chunked path builds the action distribution without drawing the unused sample that
 the unchunked path draws. The CUDA RNG stream therefore differs; the gradients do not.
+
+### Physics fix: geom–hfield contact cap (MuJoCo-Warp `MJ_MAXCONPAIR` 50 → 384)
+
+The pinned backend keeps at most 50 candidate contacts per geom–hfield pair. Once 50 hfield
+prisms touch a geom, it skips every remaining cell (printing one warning per skipped cell).
+
+On the native hfields, a G1 torso or thigh capsule lying on the 0.025 m stones hfield
+covers more cells than that. It lost support over part of its length and fell through:
+a capsule centre ended at z = −2.2 m. In the first lab run this caused:
+- joint-limit penalties of −45 to −560 per episode, and roll-rate, return and value-loss
+  spikes, in 30 of the first 100 iterations;
+- 60M warning lines in about 45 min.
+
+`ame2_mjlab.hfield_contacts.apply_hfield_contact_cap(384)` runs in `Ame2Env.__init__`
+before any collision kernel is built (`Ame2EnvCfg.ame2_hfield_max_contacts`). It sets the
+cap on the imported `collision_convex` module (`MJ_MAXCONPAIR`, `vec_maxconpair`,
+`mat_maxconpair`), which the lazily built hfield kernel reads. No installed file is edited.
+- Only the number of candidate prisms changes; every prism is still tested, and the
+  contact reduction that follows is unchanged.
+- Terrain, rewards and learning settings are untouched.
+- Contact-sensor code keeps the backend value; native sensors are disabled in this task.
+
+Cap selection: `scripts/hfield_contact_cap_test.py`, MuJoCo-Warp kernels on the CPU device.
+Every distinct G1 collision geom shape is dropped lying (yaw 0/30/45°) from 0.3 m, carrying
+**2× its G1 body mass**, and penetration is compared with the same body on a box floor.
+
+| Terrain | Overflow lines at cap 50 / 192 / 256 | Torso/pelvis/thigh/shin max excess vs box at cap 256 (cap 50) |
+|---|---|---|
+| flat hfield 0.025 m (stone-top proxy) | 321,212 / 14,692 / **0** | **1.8 mm** (95.9 mm) |
+| flat hfield 0.05 m (normal elevation range) | — / — / 0 | 1.0 mm |
+| real stones hfield (hardest tile) | 64,379 / 96 / **0** | random drops are dominated by real gaps (source void) |
+| real rough hfield 0.05 m (hardest tile) | 4,342 / 0 / 0 | −1.3 mm |
+| climb caps | 0 / 0 / 0 | 0.7 mm |
+
+In the lying-geom test, 256 is the smallest value with no overflow on any hfield type, with
+double masses as margin. On the full board, however, a 1024-env learning probe (falling
+robots, deep pits) still printed 312 overflow lines at 256 (`>= 256`) in 3 iterations, so the
+cap was raised again:
+
+| Cap | Overflow lines (1024 envs, 3 iterations + warm-up) | s/iteration | Peak process VRAM |
+|---|---|---|---|
+| 50 (backend default) | about 22,000 per iteration (first lab run) | 16.6 | 10,298 MiB |
+| 256 | 312 | 15.93 | 10,456 MiB (with checks) |
+| **384 (chosen)** | **0** | **16.32** | **9,618 MiB** |
+| 512 | 0 | 17.26 (48 h would not hold) | 9,936 MiB |
+
+VRAM varies run to run by several hundred MiB (PyTorch caching), so all peaks are within
+the 10.5 GB limit. 384 is the smallest value with no overflow on the full board that keeps
+10,000 iterations under 48 h (≈ 45.3 h).
+
+Residual, independent of the cap (identical at 50 and 256): thin geoms dropped alone onto a
+perfectly flat 0.05 m hfield sink deeper than on a box (1 cm foot capsules and wrist, up
+to 0.32 m). This does not happen at 0.025 m, on the real rough tiles, or for the heavy
+geoms. It is a drop-test tunnelling effect of a lone 1 cm geom; on the robot the feet are
+attached to the leg.
+
+The launch script (`scripts/launch_lab.sh`) filters any remaining overflow warnings out of
+the training log and counts them in `logs/ame2/<run>.overflow_count`.
