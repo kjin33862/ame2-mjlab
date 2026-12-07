@@ -84,11 +84,19 @@ def train():
                    help='stop the run at the first tunnelling event or contact-cap overflow (needs --diagnostics)')
     p.add_argument('--stop-after', type=int, default=None,
                    help='stop after N iterations (screens); max_iterations and all schedules are unchanged')
+    p.add_argument('--num-envs', type=int, default=None,
+                   help='resource override of the profile env count (docs/parity.md)')
+    p.add_argument('--max-iterations', type=int, default=None,
+                   help='resource override of the profile iteration count (keep envs x iterations)')
     p.add_argument('--stones', choices=('hfield', 'box', 'mesh'), default='hfield',
                    help='stones terrain representation (simulator adaptation; see docs/parity.md)')
     args = p.parse_args()
     from .tasks.g1.rl_cfg import run_config, LAB_ENV_COUNT_STATUS
     run = run_config(args.profile)
+    if args.num_envs is not None or args.max_iterations is not None:
+        from dataclasses import replace as _replace
+        run = _replace(run, num_envs=args.num_envs or run.num_envs,
+                       max_iterations=args.max_iterations or run.max_iterations)
     if args.print_config:
         print(json.dumps(dict(profile=args.profile, run=run.to_dict(),
                               lab_env_count_status=LAB_ENV_COUNT_STATUS,
@@ -103,6 +111,7 @@ def train():
     from .learning.runner import TeacherRunner
     from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
     env_cfg = make_env_cfg(args.profile)
+    env_cfg.scene.num_envs = run.num_envs
     set_stones(env_cfg, args.stones)
     env = RslRlVecEnvWrapper(Ame2Env(env_cfg, device=args.device), clip_actions=100.)
     try:

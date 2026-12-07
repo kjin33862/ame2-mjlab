@@ -462,3 +462,22 @@ off the GPU; outputs are unchanged.
 - Speed: **26.0 s/iteration** at steady state, against 16.3 with hfield stones. The NXN
   broadphase tests 2.23M robot-terrain pairs per world instead of ≈0.3M.
 - 10,000 iterations project to ≈72.2 h. The env count stays 1024.
+
+### Resource setting: 512 envs × 20,000 iterations (fallback, same total samples)
+
+The 1024-env screen with exact stone boxes (`lab_screen_B_20261207_044007`) ran 67 clean
+iterations: no tunnelling, no overflow, 4 spike episodes. It then stopped on a MuJoCo-Warp
+CUDA-graph out-of-memory. The process peak was 10.3 GB, and the device (shared with display
+processes, ≈0.47 GB) had too little headroom for the solver's per-launch graph allocations.
+Following the agreed fallback, the lab run uses **512 envs × 20,000 iterations**: the same
+total samples, set with `--num-envs 512 --max-iterations 20000`. These are resource
+settings; nothing else changes.
+- Per iteration, everything is unchanged: 24 steps per env, 4 minibatches, 5 epochs, the
+  adaptive-LR rule, and the 500-iteration save interval. Each minibatch holds half as many
+  samples.
+- Schedules (`curriculums.schedule`) are keyed to the vectorized env-step counter, as in the
+  code shared with the source. They reach each stage at the same **iteration** as before,
+  which at 512 envs is after half as many samples; the schedule code is unchanged.
+- Measured (screen `lab_screen_B512_20261207_053100`): **12.4 s/iteration**, peak process
+  VRAM **7.27 GB**. 20,000 iterations project to ≈69 h.
+- PPO micro-batches: 4 (exact; not needed for memory at 512 envs).
