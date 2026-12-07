@@ -24,6 +24,8 @@ class Ame2Env(base.ManagerBasedRlEnv):
         self._ame2_stagnation = None
         self._ame2_in_step = False
         self._ame2_step_components = None
+        self.ame2_probe = None          # optional diagnostics callable (logging only), run before resets
+        self._ame2_probe_out = None
         self.ame2_schedule = dict(yaw_limit=3.14 / 4, cone_degrees=45.0, map_z_noise=0.05)
         self.ame2_layout = nominal_layout()
         self.cfg = cfg
@@ -39,6 +41,9 @@ class Ame2Env(base.ManagerBasedRlEnv):
         if self.cfg.ame2_hfield_max_contacts:
             from ame2_mjlab.hfield_contacts import apply_hfield_contact_cap
             apply_hfield_contact_cap(self.cfg.ame2_hfield_max_contacts)
+        if self.cfg.ame2_static_pairs:
+            from ame2_mjlab import static_pairs
+            static_pairs.install()
         self.sim = Simulation(num_envs=self.scene.num_envs, cfg=self.cfg.sim, spec=self.scene.spec, variant_info=self.scene.collect_variant_info(), device=device)
         # Simulator setting (no change to contacts): the board's ~9k static terrain geoms push the
         # backend's automatic choice to SAP_SEGMENTED, which sorts every geom in every world each
@@ -152,6 +157,8 @@ class Ame2Env(base.ManagerBasedRlEnv):
         if self._ame2_in_step:
             # Capture all envs before reset hooks can reuse manager buffers.
             self._ame2_step_components = self.reward_manager._step_reward.clone()*self.step_dt
+            if self.ame2_probe is not None and self._ame2_probe_out is None:
+                self._ame2_probe_out = self.ame2_probe()
         super()._reset_idx(env_ids)
         if not self._ame2_in_step:
             self._ame2_state_cache = None
@@ -160,6 +167,7 @@ class Ame2Env(base.ManagerBasedRlEnv):
         self._ame2_phase = 'ending'
         self._ame2_state_cache = self._ame2_flags_cache = self._ame2_rates_cache = None
         self._ame2_step_components = None
+        self._ame2_probe_out = None
         self._ame2_in_step = True
         try:
             result = super().step(action.clamp(-100., 100.))
@@ -173,4 +181,6 @@ class Ame2Env(base.ManagerBasedRlEnv):
         extras['reward_components'] = components
         extras['reward_names'] = REWARD_NAMES
         extras['time_outs'] = truncated.clone()
+        if self.ame2_probe is not None:
+            extras['ame2_probe'] = self._ame2_probe_out if self._ame2_probe_out is not None else self.ame2_probe()
         return obs, reward, terminated, truncated, extras

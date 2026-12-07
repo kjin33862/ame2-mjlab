@@ -32,7 +32,6 @@ import numpy as np
 
 SLAB_THICKNESS = .05
 HF_BASE = 1.
-CAP_BASE = .02
 SEAM = 1e-4
 FRICTION = (1., .005, .0001)
 
@@ -158,10 +157,13 @@ def _capped(mesh):
     to_world = lambda p: c0+R @ p
     box_half = np.array([hx, hy, (lo-zb)/2])
     geoms = [NativeGeom('box', to_world(np.array([cx, cy, (zb+lo)/2])), R, box_half, 'capped', False)]
+    # The cap's solid base reaches the box bottom (it overlaps the box): with a thin base, a
+    # body pressed deeper than half the cap prism's height is pushed down through the cap
+    # (minimum-penetration direction flips) and fights the box; see docs/parity.md.
     if hi-lo > 1e-9:
         data = ((H-lo)/(hi-lo)).T[::-1]
         geoms.append(NativeGeom('hfield', to_world(np.array([cx, cy, lo])), R,
-                                np.array([hx, hy, hi-lo, min(CAP_BASE, lo-zb)]), 'capped', False, data))
+                                np.array([hx, hy, hi-lo, max(lo-zb, 1e-4)]), 'capped', False, data))
     return geoms
 
 
@@ -230,6 +232,7 @@ def _resampled(mesh, base, pitch):
 
 
 STONE_PIT_DEPTH = .5
+STONES_BASE = 2.      # solid depth under the stones hfield's lowest level (pit bottom); parity.md
 
 
 def _stones_hfield(mesh, pitch):
@@ -252,7 +255,7 @@ def _stones_hfield(mesh, pitch):
     Z = np.where(finite, Z, bottom)
     top = Z.max()
     elev = max(top-bottom, 1e-4)
-    g = NativeGeom('hfield', np.array([cx, cy, bottom]), np.eye(3), np.array([rx, ry, elev, .1]),
+    g = NativeGeom('hfield', np.array([cx, cy, bottom]), np.eye(3), np.array([rx, ry, elev, STONES_BASE]),
                    'stones_hfield', False, ((Z-bottom)/elev).T[::-1])
     g.pitch, g.gap_fraction = pitch, float(1-finite.mean())
     return [g]
@@ -358,3 +361,50 @@ def tile_spec(geoms):
         else:
             raise ValueError(g.kind)
     return spec
+
+
+SURFACE_PITCH = .05
+
+
+def surface_grid(geoms, x0, y0, nx, ny, pitch=SURFACE_PITCH):
+    """Top surface of a tile's native geoms on cell centres, and the solid under it (diagnostics only).
+
+    Heights are ray-cast straight down (CPU MuJoCo) at the centre of each pitch cell, offset by
+    a few tenths of a millimetre so no ray lies exactly on an hfield grid line. For each hit the
+    underside of the hit geom is found by a ray up from below against that geom only: a box's
+    bottom face; an hfield counts as solid all the way down (-inf), since nothing may lie under
+    one. Cells without terrain are NaN in both. Returns float32 (top, underside), (nx, ny), i along x.
+    """
+    import mujoco
+    spec = mujoco.MjSpec()
+    spec.worldbody.add_body(name='terrain')
+    spec.attach(tile_spec(geoms), prefix='t_', frame=spec.worldbody.add_frame())
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    top = max(float(d.geom_xpos[:, 2].max()+m.geom_rbound.max()), 1.)+1.
+    low = float(d.geom_xpos[:, 2].min()-m.geom_rbound.max())-1.
+    gid = np.zeros(1, np.int32)
+    down, up = np.array([0., 0., -1.]), np.array([0., 0., 1.])
+    p = np.array([0., 0., top]); q = np.array([0., 0., low])
+    surface = np.full((nx, ny), np.nan, np.float32)
+    under = np.full((nx, ny), np.nan, np.float32)
+    HF = mujoco.mjtGeom.mjGEOM_HFIELD
+    for i in range(nx):
+        p[0] = q[0] = x0+(i+.5)*pitch+3e-4
+        for j in range(ny):
+            p[1] = q[1] = y0+(j+.5)*pitch+4e-4
+            dist = mujoco.mj_ray(m, d, p, down, None, 1, -1, gid)
+            if dist < 0:
+                continue
+            surface[i, j] = top-dist
+            g = int(gid[0])
+            if m.geom_type[g] == HF:
+                under[i, j] = -np.inf
+                continue
+            if m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH:
+                u = mujoco.mj_rayMesh(m, d, g, q, up)
+            else:
+                u = mujoco.mju_rayGeom(d.geom_xpos[g], d.geom_xmat[g], m.geom_size[g], q, up, int(m.geom_type[g]))
+            under[i, j] = low+u if u >= 0 else surface[i, j]
+    return surface, under

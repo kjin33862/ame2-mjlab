@@ -35,6 +35,7 @@ class Ame2EnvCfg(ManagerBasedRlEnvCfg):
     ame2_broadphase: str | None = 'NXN'       # simulator setting; None keeps the backend's automatic choice
     ame2_broadphase_filter: tuple = ('PLANE', 'SPHERE', 'AABB')
     ame2_hfield_max_contacts: int | None = HFIELD_MAX_CONTACTS   # backend default 50 drops contacts (parity.md)
+    ame2_static_pairs: bool = False           # build the pair table without static terrain-terrain pairs (static_pairs.py)
 
 
 def make_env_cfg(profile='source', *, play=False, smoke_fixture=None):

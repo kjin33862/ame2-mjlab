@@ -228,3 +228,13 @@ class MicroBatchEquivalenceTest(unittest.TestCase):
 
     def test_chunked_update_matches_with_value_loss_renorm(self):
         self._check(renorm_max_value_loss=1e-6)
+
+    def test_minibatch_log_matches_between_paths(self):
+        a, b = self._pair()
+        torch.manual_seed(7); a.update()
+        torch.manual_seed(7); b.update()
+        self.assertEqual(len(a.minibatch_log), 4)          # 2 epochs x 2 minibatches
+        for (ka, la), (kb, lb) in zip(a.minibatch_log, b.minibatch_log):
+            self.assertAlmostEqual(ka, kb, delta=1e-6*max(1., abs(ka)))
+            self.assertEqual(la, lb)
+        self.assertEqual(a.minibatch_log[-1][1], a.learning_rate)

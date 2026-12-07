@@ -61,6 +61,13 @@ def smoke(profile, device, steps):
         env.close()
 
 
+def set_stones(env_cfg, stones):
+    """Stones as one hfield per tile (default) or exact stone geoms; the latter needs the
+    reduced pair table (ame2_mjlab.static_pairs)."""
+    env_cfg.scene.terrain.stones = stones
+    env_cfg.ame2_static_pairs = stones != 'hfield'
+
+
 def train():
     p = parser()
     p.add_argument('--smoke', action='store_true')
@@ -71,6 +78,14 @@ def train():
                    help='split each PPO minibatch into N gradient-accumulation chunks (memory only)')
     p.add_argument('--wandb-project', default=None,
                    help='also log scalars to this W&B project (uses the existing W&B login)')
+    p.add_argument('--diagnostics', action='store_true',
+                   help='log per-family spike/tunnelling/contact-cap counts and per-minibatch KL/LR (logging only)')
+    p.add_argument('--stop-on-diagnostics', action='store_true',
+                   help='stop the run at the first tunnelling event or contact-cap overflow (needs --diagnostics)')
+    p.add_argument('--stop-after', type=int, default=None,
+                   help='stop after N iterations (screens); max_iterations and all schedules are unchanged')
+    p.add_argument('--stones', choices=('hfield', 'box', 'mesh'), default='hfield',
+                   help='stones terrain representation (simulator adaptation; see docs/parity.md)')
     args = p.parse_args()
     from .tasks.g1.rl_cfg import run_config, LAB_ENV_COUNT_STATUS
     run = run_config(args.profile)
@@ -87,11 +102,14 @@ def train():
     from .tasks.g1.environment import Ame2Env
     from .learning.runner import TeacherRunner
     from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
-    env = RslRlVecEnvWrapper(Ame2Env(make_env_cfg(args.profile), device=args.device), clip_actions=100.)
+    env_cfg = make_env_cfg(args.profile)
+    set_stones(env_cfg, args.stones)
+    env = RslRlVecEnvWrapper(Ame2Env(env_cfg, device=args.device), clip_actions=100.)
     try:
         log_dir = args.log_dir or Path('logs/ame2')/datetime.now().strftime('%Y%m%d_%H%M%S')
         runner = TeacherRunner(env, run.to_dict(), str(log_dir), args.device, wandb_project=args.wandb_project,
-                               micro_batches=args.micro_batches)
+                               micro_batches=args.micro_batches, diagnostics=args.diagnostics,
+                               stop_on_diagnostics=args.stop_on_diagnostics, stop_after=args.stop_after)
         if args.resume: runner.load(args.resume)
         runner.learn(run.max_iterations, init_at_random_ep_len=True)
     finally:

@@ -1,6 +1,9 @@
 #!/bin/bash
 # Detached lab-profile launch (setsid/nohup; survives the launching session).
-#   scripts/launch_lab.sh [RUN_NAME]
+#   scripts/launch_lab.sh [RUN_NAME [EXTRA ame2-train ARGS...]]
+# e.g. scripts/launch_lab.sh lab_screen --diagnostics --stop-on-diagnostics --stop-after 150
+# With --diagnostics the trainer itself counts (and drops) the overflow lines (ame2_mjlab.diagnostics);
+# the awk filter below stays as a backstop.
 # Lab profile: 1024 envs, 10000 updates, save every 500; exact PPO gradient accumulation over
 # 4 chunks per minibatch; W&B scalars to project ame2-mjlab. The backend prints one line per
 # skipped hfield cell when its geom-hfield contact cap overflows; those lines (and their
@@ -9,12 +12,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RUN=${1:-lab_baseline_$(date +%Y%m%d_%H%M%S)}
+shift || true
+EXTRA="$*"
 mkdir -p logs/ame2
 LOG=logs/ame2/$RUN.log
 OVERFLOW=logs/ame2/$RUN.overflow_count
 setsid nohup bash -c "
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True .venv/bin/ame2-train --profile lab --device cuda:0 \
-    --micro-batches 4 --wandb-project ame2-mjlab --log-dir logs/ame2/$RUN < /dev/null 2>&1 \
+    --micro-batches 4 --wandb-project ame2-mjlab --log-dir logs/ame2/$RUN $EXTRA < /dev/null 2>&1 \
   | awk -v cnt=$OVERFLOW '
       /height field collision overflow/ {n++; if (n % 1000 == 1) {print n > cnt; close(cnt)}; skip=1; next}
       skip && /^ decrease the number of hfield rows\/cols/ {skip=0; next}

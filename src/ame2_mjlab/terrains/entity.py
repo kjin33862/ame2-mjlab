@@ -56,7 +56,19 @@ class SourceTerrain(TerrainEntity):
         else:
             raise ValueError(self.cfg.collision)
         self.native_counts = {}
-        for row, column, origin, target_patches, plan in tiles:
+        # Native top surface of the whole board (diagnostics only: tunnelling detection).
+        self.surface_pitch = None
+        if self.cfg.collision == 'native':
+            from .native import SURFACE_PITCH
+            self.surface_pitch = SURFACE_PITCH
+            self.surface_origin = (-cfg.num_rows*cfg.size[0]/2, -cfg.num_cols*cfg.size[1]/2)
+            n = int(round(cfg.size[0]/SURFACE_PITCH)), int(round(cfg.size[1]/SURFACE_PITCH))
+            self.surface_map = np.full((cfg.num_rows*n[0], cfg.num_cols*n[1]), np.nan, np.float32)
+            self.underside_map = np.full_like(self.surface_map, np.nan)
+        for row, column, origin, target_patches, plan, *surface in tiles:
+            if surface:
+                cells = np.s_[row*n[0]:(row+1)*n[0], column*n[1]:(column+1)*n[1]]
+                self.surface_map[cells], self.underside_map[cells] = surface[0]
             if target_patches.shape != (30, 3) or not np.isfinite(target_patches).all():
                 raise RuntimeError('Every active tile must supply 30 finite target patches')
             if self.cfg.collision == 'native':

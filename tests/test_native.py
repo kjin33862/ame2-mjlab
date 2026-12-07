@@ -67,6 +67,17 @@ class NativeTerrainTest(unittest.TestCase):
             self.assertEqual(sum(g.source == 'capped' and g.kind == 'hfield' for g in geoms),
                              sum(g.source == 'capped' and g.kind == 'box' for g in geoms))
 
+    def test_cap_base_reaches_box_bottom(self):
+        """Thick solids (tunnelling fix): a cap hfield's base spans its whole box below the cap."""
+        _, geoms = self.build(8, 20)
+        caps = [g for g in geoms if g.source == 'capped' and g.kind == 'hfield']
+        boxes = [g for g in geoms if g.source == 'capped' and g.kind == 'box']
+        self.assertTrue(caps)
+        for cap, box in zip(caps, boxes):
+            np.testing.assert_allclose(cap.rot, box.rot)
+            bottom = box.pos-box.rot[:, 2]*box.size[2]
+            self.assertAlmostEqual(float(cap.size[3]), float((cap.pos-bottom) @ box.rot[:, 2]), places=9)
+
     def test_heightfield_matches_source_where_no_vertices_shift(self):
         r, c, f, d, s = min((p for p in tile_plan(self.cfg) if p[2] == 'rough'), key=lambda p: p[3])
         tile, geoms = native.native_from_plan(self.cfg, f, d, s, r, c)

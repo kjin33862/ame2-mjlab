@@ -28,8 +28,12 @@ def checkpoint_metadata(layout, reward_names=REWARD_NAMES):
 class TeacherRunner:
     wandb_project = None    # optional W&B project (scalars only)
     wandb_run = None
+    diagnostics = None      # logging only (ame2_mjlab.diagnostics)
+    stop_on_diagnostics = False
+    stop_after = None
 
-    def __init__(self, env, train_cfg, log_dir=None, device='cpu', wandb_project=None, micro_batches=1):
+    def __init__(self, env, train_cfg, log_dir=None, device='cpu', wandb_project=None, micro_batches=1,
+                 diagnostics=False, stop_on_diagnostics=False, stop_after=None):
         self.env, self.cfg, self.device = env, train_cfg, device
         self.wandb_project = wandb_project
         self.wandb_run = None
@@ -48,6 +52,15 @@ class TeacherRunner:
         self.alg.micro_batches = micro_batches   # memory only; same gradients (see PPO._update_chunked)
         self.current_learning_iteration = 0
         self.writer = None
+        # Logging only (no effect on learning): see ame2_mjlab.diagnostics.
+        self.diagnostics = None
+        self.stop_on_diagnostics = stop_on_diagnostics
+        self.stop_after = stop_after       # stop the loop after this many iterations (screens); schedules unchanged
+        if diagnostics:
+            from ame2_mjlab.diagnostics import EnvProbe, TrainingDiagnostics
+            from ame2_mjlab.hfield_contacts import current_hfield_contact_cap
+            raw.ame2_probe = EnvProbe(raw)
+            self.diagnostics = TrainingDiagnostics(env, current_hfield_contact_cap(), names)
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
         if init_at_random_ep_len:
@@ -65,6 +78,7 @@ class TeacherRunner:
                                             config=dict(config=self.cfg, **self.metadata), resume='allow')
         self.alg.actor.train(); self.alg.critic.train()
         obs = self.env.get_observations().to(self.device)
+        start = self.current_learning_iteration
         end = self.current_learning_iteration+num_learning_iterations
         num_envs = self.storage.num_envs
         ep_len = torch.zeros(num_envs, device=self.device)
@@ -86,6 +100,8 @@ class TeacherRunner:
                             {**extras, 'reward_components': extras['reward_components'].to(self.device),
                              'time_outs': extras['time_outs'].to(self.device)})
                         obs = next_obs.to(self.device)
+                        if self.diagnostics is not None:
+                            self.diagnostics.step(extras, dones)
                         ep_len += 1; ep_ret += rewards.to(self.device)
                         done = dones.to(self.device).bool()
                         if done.any():
@@ -102,6 +118,9 @@ class TeacherRunner:
                 scalars['PPO/entropy_coef'] = self.alg.entropy_coef
                 scalars['PPO/learning_rate'] = self.alg.learning_rate
                 scalars['Policy/mean_noise_std'] = self.action_std()
+                scalars.update(self.minibatch_scalars())
+                if self.diagnostics is not None:
+                    scalars.update(self.diagnostics.finish_iteration())
                 if done_len:
                     scalars['Train/mean_episode_length'] = torch.cat(done_len).float().mean().item()
                     scalars['Train/mean_episode_return'] = torch.cat(done_ret).float().mean().item()
@@ -112,12 +131,40 @@ class TeacherRunner:
                     self.wandb_run.log(scalars, step=iteration+1)
                 if self.log_dir and (iteration+1)%self.cfg['save_interval'] == 0:
                     self.save(self.log_dir/f'model_{iteration+1}.pt')
+                if self.log_dir:
+                    with open(self.log_dir/'minibatch_kl_lr.jsonl', 'a') as f:
+                        f.write(json.dumps(dict(iteration=iteration+1, kl=[k for k, _ in self.alg.minibatch_log],
+                                                lr=[l for _, l in self.alg.minibatch_log]))+'\n')
+                print(f"iteration {iteration+1} return {scalars.get('Train/mean_episode_return', float('nan')):.2f} "
+                      f"lr {self.alg.learning_rate:.2e} kl_mean {scalars['PPO_minibatch/kl_mean']:.4f} "
+                      + (f"spikes {scalars['Diag/all/spike_episodes']} tunnel_eps {scalars['Diag/all/tunnel_episodes']} "
+                         f"tunnel_steps {scalars['Diag/all/tunnel_steps']} overflow {scalars['Diag/all/overflow_lines']}"
+                         if self.diagnostics is not None else ''), flush=True)
+                if self.diagnostics is not None and self.stop_on_diagnostics:
+                    t = self.diagnostics.totals
+                    if t['tunnel_steps'] or t['overflow_lines']:
+                        raise RuntimeError(f'Stop rule: tunnelling or contact-cap overflow at iteration {iteration+1}: {t}')
+                if self.stop_after is not None and iteration+1-start >= self.stop_after:
+                    break
             if self.log_dir:
                 self.save(self.log_dir/f'model_{self.current_learning_iteration}.pt')
         finally:
             if self.writer: self.writer.close()
             if self.wandb_run is not None:
                 self.wandb_run.finish(); self.wandb_run = None
+
+    def minibatch_scalars(self):
+        log = self.alg.minibatch_log
+        if not log:
+            return {}
+        kl = [k for k, _ in log]; lr = [l for _, l in log]
+        floor = 1e-5    # adaptive_lr's lower clamp
+        out = {f'PPO_minibatch/kl_{i:02d}': v for i, v in enumerate(kl)}
+        out.update({f'PPO_minibatch/lr_{i:02d}': v for i, v in enumerate(lr)})
+        out.update({'PPO_minibatch/kl_mean': sum(kl)/len(kl), 'PPO_minibatch/kl_max': max(kl),
+                    'PPO_minibatch/lr_min': min(lr), 'PPO_minibatch/lr_max': max(lr),
+                    'PPO_minibatch/lr_at_floor_fraction': sum(l <= floor*(1+1e-6) for l in lr)/len(lr)})
+        return out
 
     def action_std(self):
         actor = self.alg.actor

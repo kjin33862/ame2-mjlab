@@ -57,6 +57,7 @@ class PPO:
         self.actor, self.critic, self.storage = actor, critic, storage
         self.reflection, self.cfg = reflection, cfg
         self.learning_rate = cfg.learning_rate
+        self.minibatch_log = []
         self.entropy_coef = cfg.entropy_coef
         self.completed_updates = 0
         self.optimizer = torch.optim.Adam(chain(actor.parameters(), critic.parameters()), lr=self.learning_rate)
@@ -86,6 +87,7 @@ class PPO:
     def update(self):
         cfg = self.cfg
         metrics = dict(value=0., surrogate=0., entropy=0.)
+        self.minibatch_log = []          # (KL, LR after the adaptive step) per minibatch; logging only
         for batch in self.storage.batches(cfg.num_mini_batches, cfg.num_learning_epochs):
             if self.micro_batches > 1:
                 self._update_chunked(batch, metrics)
@@ -104,6 +106,7 @@ class PPO:
                 self.learning_rate = adaptive_lr(self.learning_rate, kl, cfg.desired_kl)
                 for group in self.optimizer.param_groups:
                     group['lr'] = self.learning_rate
+                self.minibatch_log.append((kl, self.learning_rate))
             ratio = torch.exp(log_prob-batch.old_log_prob.squeeze(-1))
             advantage = batch.advantages.squeeze(-1)
             surrogate = torch.maximum(-advantage*ratio, -advantage*ratio.clamp(1-cfg.clip_param, 1+cfg.clip_param)).mean()
@@ -152,6 +155,7 @@ class PPO:
             self.learning_rate = adaptive_lr(self.learning_rate, kl, cfg.desired_kl)
             for group in self.optimizer.param_groups:
                 group['lr'] = self.learning_rate
+            self.minibatch_log.append((kl, self.learning_rate))
             full_value = value_sum/value_count
             scale = cfg.renorm_max_value_loss/full_value if full_value > cfg.renorm_max_value_loss else 1.
         # Pass 2: accumulate each chunk's share of the minibatch-mean loss.

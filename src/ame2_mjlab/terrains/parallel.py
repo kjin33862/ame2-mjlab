@@ -56,14 +56,17 @@ def board_plans(cfg, workers=None):
 
 def _build_native(args):
     cfg, (row, column, family, difficulty, seed), pitch, stones, stones_pitch = args
-    from .native import native_from_plan
+    from .native import native_from_plan, surface_grid, SURFACE_PITCH
     tile, geoms = native_from_plan(cfg, family, difficulty, seed, row, column, pitch=pitch, stones=stones,
                                    stones_pitch=stones_pitch)
-    return row, column, tile.origin, tile.target_patches, geoms
+    # Diagnostics only (tunnelling detection): the native top surface of this tile.
+    n = int(round(cfg.size[0]/SURFACE_PITCH)), int(round(cfg.size[1]/SURFACE_PITCH))
+    x0, y0 = row*cfg.size[0]-cfg.num_rows*cfg.size[0]/2, column*cfg.size[1]-cfg.num_cols*cfg.size[1]/2
+    return row, column, tile.origin, tile.target_patches, geoms, surface_grid(geoms, x0, y0, *n)
 
 
 def board_native(cfg, pitch, stones, stones_pitch=.025, workers=None):
-    """Yield (row, column, origin, target_patches, native_geoms) in tile_plan order."""
+    """Yield (row, column, origin, target_patches, native_geoms, surface_grid) in tile_plan order."""
     workers = default_workers() if workers is None else workers
     jobs = [(cfg, entry, pitch, stones, stones_pitch) for entry in tile_plan(cfg)]
     if workers <= 1 or len(jobs) <= 1:
