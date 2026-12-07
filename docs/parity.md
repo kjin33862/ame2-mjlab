@@ -355,3 +355,55 @@ attached to the leg.
 
 The launch script (`scripts/launch_lab.sh`) filters any remaining overflow warnings out of
 the training log and counts them in `logs/ame2/<run>.overflow_count`.
+
+### Physics fix: thick solids under hfields (tunnelling), and why stones stay an hfield
+
+**Diagnosis** (`scripts/spike_diagnosis.py`, CPU, lab task and terrain code, initial
+stochastic policy, 96 envs on a 10×20 board, 3,000 steps, seed 0; deterministic: a rerun
+reproduces the same episodes). Tunnelling = a robot link origin more than 5 cm inside a solid
+(below the native top surface, min-pooled ±7.5 cm; under a box only inside the box;
+`ame2_mjlab.diagnostics`). Spike = a step with reward (excluding the early-termination
+penalty) below −10.
+
+- 6,423 episodes, 58 spike episodes: 57 on stones (19 tunnelling, 17 wedging, 21 other),
+  1 on obstacles (wedging). Every tunnelling episode was on stones, almost all at level 0.
+- Entry of each tunnelling episode (the step a body first went inside the solid, and the geom
+  it entered; `--record`, then rendered with `scripts/render_spike_cases.py`):
+
+| Entry | Geom entered | Mechanism | Fixed by a thicker base |
+|---|---|---|---|
+| top of the stones-tile platform | cap hfield (0.35 m grid) with a **2 cm** base over its box | a hard foot strike pushes the foot more than half the thin cap prism deep; the cap's minimum-penetration direction flips downward and pushes it into the box | **yes** |
+| side of a tall stone | stones hfield (0.025 m) | a leg moves sideways into a narrow 1.5–2.3 m stone column during a jump or fall; the 2.5 cm prisms resolve lateral penetration poorly, and the solver later ejects the body (one case at 22 m/s, return −7,478) | no |
+| pit bottom | stones hfield, 0.1 m base | — | yes |
+
+  Counts per entry type are in the launch report (`~/ref/ame2_launch_report.md`).
+
+**Fix (applied, surfaces unchanged).**
+- The stones hfield base (solid under the pit bottom) goes from 0.1 m to 2.0 m (`STONES_BASE`).
+- Every cap hfield (climb walls, stones platform) now has a base reaching its box's bottom
+  (was `min(0.02, box height)`); the cap overlaps its box.
+- Rough/boxes/obstacles keep `HF_BASE = 1.0` (no tunnelling there).
+- Checked on 9 stones/climb tiles (3 difficulties each): the ray-cast top surface on the
+  0.05 m diagnostic grid is bit-identical (max difference 0.0, same no-terrain cells). Pit depths
+  are unchanged; target patches come from the source meshes and are unchanged by construction.
+
+**Exact stone geoms (option B), measured and rejected.** `--stones box|mesh` builds each
+stone as its own geom (the source stones are sheared prisms: tops offset 5–15 cm from their
+bases, so only `mesh` is exact). The pinned `put_model` would enumerate 2.3e9 pairs;
+`ame2_mjlab.static_pairs` passes it the same upper-triangular pairs minus the pairs of geoms
+welded to one body (always dropped by the backend), so all arrays the NXN broadphase reads
+are identical. `scripts/check_static_pairs.py` on a hardest stones tile + G1, 8 worlds, 300
+steps: pair tables equal, and contacts and qpos **bitwise equal** to the default for both box
+and mesh stones. On the full board, however, the model has **67,656 geoms** (native hfield
+board: 9,174), and MuJoCo-Warp keeps per-world copies of every geom's pose and of the
+height-scan BVH inputs:
+- the physics data alone add 1024 × 58,482 × 48 B ≈ 2.9 GB;
+- the height-scan render context failed to allocate 2.49 GB (geom orientations alone), about
+  5.5 GB in total.
+With the current 10.35 GB peak, neither part fits 11 GB, so option B is not usable at
+1024 envs on this GPU.
+
+**Screen with the fix** (`lab_screen_20261207_020808`, full board, 1024 envs, stop rules on):
+stopped at iteration 2 by one stones tunnelling step (5.3 cm deep). The same iteration had a
+stones spike episode with a −634,876 joint-limit step. Overflow: 0. The remaining
+mechanism is the stones-hfield side wall; see the launch report for options.
