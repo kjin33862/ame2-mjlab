@@ -214,3 +214,8 @@
   flatness rule on the native surface. In each, one ring point lies within one hfield pitch
   of a 0.3–3 m vertical step. Resolving this changes goals, so it awaits a decision.
   No training has been launched.
+
+- Decisions before launch: source target patches kept unchanged (option A; the 44 failures
+  are recorded as measured terrain error in parity.md). Lab save interval set to 500
+  (resource only; the profile test now authorizes env count, update count and save
+  interval as the only differences from source).

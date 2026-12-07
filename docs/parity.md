@@ -260,7 +260,10 @@ family radius, all hits finite, max − min ≤ the family's `max_height_diff`.
   edge next to a gap, or an obstacle wall. The hfield ramp or pit puts that point
   0.3–2.9 m away from the source height.
 - The patch centres themselves stay on the same surface as in the source.
-- Not resolved: replacing these goals would change targets (see the stage 8 launch report).
+- **Decision (option A): the source target patches are kept unchanged.** Goals are identical
+  to ame2_minimal. These 44 (0.24%) are a measured terrain error: one ring point within one
+  hfield pitch of a 0.3–3 m vertical step reads 0.3–2.9 m off on the native surface.
+  `scripts/check_native_board.py` reports them (`patches.invalid_patches`).
 
 ### Simulator setting: broadphase
 

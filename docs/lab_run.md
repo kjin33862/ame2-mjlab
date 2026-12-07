@@ -45,7 +45,7 @@ After validation and the memory decision, the intended lab launch is:
 
 The supplied lab profile requests 10000 updates; source requests 5000. All other
 settings match: seed 42, 24 steps, five epochs/four minibatches, Adam/fp32 and
-save interval 2000. The runner logs locally to TensorBoard and saves ordered
+save interval 2000 (source); the lab profile saves every 500 updates. The runner logs locally to TensorBoard and saves ordered
 reward/joint/body/source metadata, optimizer, completed updates, entropy, LR and
 RNG. Resume restores learning state, not exact simulator trajectories. A resumed
 `learn` call adds the configured update count, matching the source runner API.
@@ -56,8 +56,8 @@ No memory probe or launch was performed during stages 1–7 on this laptop.
 
 Measured on the lab RTX 2080 Ti at 1024 envs (`scripts/lab_probe.py probe --micro-batches 4`):
 peak process VRAM 10,294 MiB, 15.9 s per iteration, 44.1 h projected for 10,000 iterations.
-Launch is on hold: 44 target patches fail on the native surface (see PROGRESS.md and
-docs/parity.md).
+The 44 target patches that fail on the native surface are kept unchanged (option A,
+recorded in docs/parity.md).
 
 Intended launch, once approved. Detached with setsid/nohup, since tmux is not installed on
 the lab machine:
