@@ -99,6 +99,14 @@ def build_env(args):
 
 def evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
     import torch
+    # The env is reused across checkpoints: its buffers become inference tensors during the
+    # first evaluation, so every later reset must also run in inference mode.
+    with torch.inference_mode():
+        return _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir)
+
+
+def _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
+    import torch
     import mujoco
     import imageio.v2 as imageio
     from ame2_mjlab.tasks.g1.rl_cfg import run_config
@@ -185,6 +193,7 @@ def main():
     ap.add_argument('--poll-s', type=float, default=60.)
     ap.add_argument('--pause-s', type=float, default=30.)
     ap.add_argument('--wandb-project', default='ame2-mjlab')
+    ap.add_argument('--wandb-id', default=None, help='resume this W&B eval run (after a watcher restart)')
     ap.add_argument('--once', default=None, help='evaluate this checkpoint once and exit (test)')
     args = ap.parse_args()
     import torch
@@ -201,7 +210,7 @@ def main():
     if args.wandb_project and not args.once:
         import wandb
         wb = wandb.init(project=args.wandb_project, name=f'{run_dir.name}_eval', group=run_dir.name,
-                        job_type='eval', dir=str(out_dir), resume='allow',
+                        job_type='eval', dir=str(out_dir), resume='allow', id=args.wandb_id,
                         config=dict(families=FAMILIES, rows=ROWS, per_tile=args.per_tile, stones=args.stones))
     print('eval watcher ready', run_dir, flush=True)
     while True:
