@@ -482,6 +482,36 @@ settings; nothing else changes.
   VRAM **7.27 GB**. 20,000 iterations project to ≈69 h.
 - PPO micro-batches: 4 (exact; not needed for memory at 512 envs).
 
+### Resource setting: 10 × 20 terrain board (fewer column realizations, same distribution)
+
+The Muon lab run trains on a **10-row × 20-column** board instead of the source's 10 × 60,
+set with `--board-cols 20`. The code default stays at 60. Only the number of column
+realizations changes:
+- Same generators and family proportions: one column per 0.05 family (rough, stair_down,
+  stair_up, boxes, obstacles, climb_down, consecutive, gap, pallets, beam), 4 climb_up and
+  6 stones. This is `column_families` at 20 columns, checked.
+- Same row difficulty sampling, per-tile seeding rule (`tile_plan`), target patches and
+  spawn origins.
+- Envs are split evenly over the columns, as in the source (`environment_columns`), so each
+  family gets the same share of envs as on 10 × 60.
+- The eval board is unchanged.
+
+The 60-column board had 3–18 independent tiles per family and difficulty row; 20 columns
+have 1–6. The family/difficulty distribution is the same, but each family has fewer
+distinct layouts.
+
+Measured at 512 envs with Muon, mean of iterations 6–30, 4 PPO micro-batches
+(`lab_muon_probe512_c60_20261207_152732`, `lab_muon_probe512_c20_20261207_155452`):
+
+| Board | Peak process VRAM | Rollout | PPO update | Iteration |
+|---|---|---|---|---|
+| 10 × 60 | 7.33 GB | 6.45 s | 6.51 s | 12.96 s |
+| 10 × 20 | 5.41 GB | 3.60 s | 6.49 s | 10.08 s |
+
+The 10 × 20 board runs 1.29× as many iterations per second (+29 %, 22 % less time per
+iteration). That meets the agreed ≥ 25 % rule, so the run uses 10 × 20. Rollout time scales
+with the number of static terrain geoms, which drive the exact-box broadphase pairs.
+
 ## Source optimizer contract (34b6fe9)
 
 This section supersedes earlier Adam baseline decisions. Read-only evidence:
