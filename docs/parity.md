@@ -680,6 +680,12 @@ flagged. The board's static collision geoms are boxes (22,077) and hfields (312)
 raises at build time. Re-checked events: 4703 -> not inside any solid; 4072 (beam ankle, map
 depth 0.0507) -> inside the beam box but 0.049 m deep, below TUNNEL_TOL. Stop rules unchanged.
 
+With `--continue-run`, `--max-iterations` is the run's total: training runs the remaining
+`max_iterations - checkpoint iteration` updates, so the resource scaling (computed from
+max_iterations) is the same as the original run's (schedules full at 0.4 x 20000 = 8000,
+entropy decay 0.9999**(5000/20000)). Without it, the source resume semantics are unchanged
+(`max_iterations` more updates).
+
 ## Resource scaling: the source's training sequence compressed into 20,000 iterations (2026-12-08)
 
 **Rule:** whatever the source ties to training progress is matched **per fraction of training**.

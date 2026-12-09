@@ -95,7 +95,8 @@ def train():
                         'distribution; default 60 as in the source; docs/parity.md)')
     p.add_argument('--continue-run', action='store_true',
                    help='with --resume: continue the stopped run (restore LR scalar, entropy coefficient, schedule '
-                        'step counter and, if saved, terrain ladder) instead of the source resume (docs/parity.md)')
+                        'step counter and, if saved, terrain ladder) instead of the source resume (docs/parity.md); '
+                        '--max-iterations is then the total, and training stops there')
     p.add_argument('--max-init-terrain-level', type=int, default=None,
                    help='initial terrain level range 0..N (default 5 as in the source)')
     p.add_argument('--wandb-name', default=None, help='W&B run name (default: the log dir name)')
@@ -141,7 +142,12 @@ def train():
                                stop_on_diagnostics=args.stop_on_diagnostics, stop_after=args.stop_after)
         runner.wandb_name, runner.wandb_group, runner.wandb_id = args.wandb_name, args.wandb_group, args.wandb_id
         if args.resume: runner.load(args.resume, continue_run=args.continue_run)
-        runner.learn(run.max_iterations, init_at_random_ep_len=True)
+        # --continue-run: --max-iterations is the run's total (it also sets the resource scaling), so train
+        # only the remaining iterations; otherwise (source resume semantics) train max_iterations more.
+        todo = run.max_iterations-runner.current_learning_iteration if args.continue_run else run.max_iterations
+        if todo <= 0:
+            raise SystemExit(f'nothing to do: checkpoint at {runner.current_learning_iteration} >= {run.max_iterations}')
+        runner.learn(todo, init_at_random_ep_len=True)
     finally:
         env.close()
 
