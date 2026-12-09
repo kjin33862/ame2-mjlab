@@ -244,7 +244,8 @@ def main():
                 for k in ('success', 'final_distance', 'fall'):
                     log[f'eval_tile/{t["family"]}_{t["tile"]}/{k}'] = t[k]
             for key, path in res['videos'].items():
-                log[f'video/{key}'] = wandb.Video(path, format='mp4')
+                # caption: W&B names media files with the previous logged step, so state the checkpoint
+                log[f'video/{key}'] = wandb.Video(path, format='mp4', caption=f'model_{it} {key}')
             wb.log(log, step=it)
         evaluated.append(ckpt.name)
         done_file.write_text(json.dumps(evaluated))
