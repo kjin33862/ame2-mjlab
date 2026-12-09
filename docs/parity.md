@@ -660,3 +660,61 @@ transitions, OOM, and any contact-cap overflow line.
   ladder then promotes from there.
 - This deviates from the source's resume semantics, and it is used only for the continuation
   of that lab run.
+
+## Resource scaling: schedules and entropy decay at 512 envs × 20,000 iterations (2026-12-08)
+
+**Change** (`ame2_mjlab/resource_scaling.py`; it reproduces the source exactly at 4096 envs ×
+5000 iterations, tested in `tests/test_resource_scaling.py`):
+- **Yaw / goal-cone / map-noise curricula.**
+  - Their duration is `24*2000 * 4096 / num_envs` per-env steps, computed from the env count
+    in `mdp/curriculums.schedule`.
+  - In the source they ramp over 24*2000 per-env steps, i.e. 2000 iterations = 196.6M
+    samples at 4096 envs.
+  - At 512 envs the duration is 384,000 per-env steps: the ramp completes at iteration
+    16,000, after the same 196.6M samples.
+  - Without scaling, they completed at iteration 2000, after 1/8 of the source's samples.
+  - The values are logged as `Curriculum/YawLimit`, `Curriculum/GoalConeAngle` and
+    `Curriculum/MapNoise`.
+- **Entropy coefficient.** The per-update decay is `0.9999 ** (5000 / max_iterations)`, set
+  in the runner; the floor stays 0.001.
+  - After `max_iterations` updates it equals the source's value after 5000 updates:
+    0.004 · 0.9999^5000 = 0.002426.
+  - At 20,000 iterations the factor is 0.999975.
+  - Without scaling, it reached the 0.001 floor at update 13,862 and stayed there.
+
+### Audit of every source quantity defined in iterations, updates, per-env steps, episodes or batch sizes
+
+- Source: 4096 envs × 24 steps × 5000 iterations = **491.5M samples**.
+- This run: 512 × 24 × 20,000 = **245.8M samples (half)**.
+- "Scale" means the quantity is changed in this commit.
+
+| Quantity (source value) | Source ties it to | At 512 × 20,000 without scaling | Action |
+|---|---|---|---|
+| Yaw reset range 0 → π over 24·2000 env steps | per-env steps (sample count at fixed envs) | full at it. 2000 (24.6M samples) | **Scaled**: full at it. 16,000 (196.6M samples, as source) |
+| Goal cone 10° → 45° over 24·2000 env steps | same | same | **Scaled** (same duration) |
+| Teacher-map z noise 0 → 0.05 over 24·2000 env steps | same | same | **Scaled** (same duration) |
+| Entropy coef 0.004, ×0.9999 per update, floor 0.001 | updates (training progress) | floor at update 13,862 | **Scaled**: 0.9999^(5000/20000) per update; ends at 0.002426 as source |
+| Adaptive LR: per minibatch, KL > 0.02 → /1.5, KL < 0.005 → ×1.5, bounds [1e-5, 1e-3] | minibatch steps; KL estimated on one minibatch | same rule; 400k adjustments vs 100k; KL from 3,072 instead of 24,576 samples (noisier) | Not scalable without changing the batch. **Remaining difference** |
+| Minibatches per update 4, epochs 5 (20 gradient steps per update) | updates | 20 per update; 400k steps in total vs 100k | Kept. **Remaining difference**: 8× more gradient steps per sample |
+| Batch per update 98,304; minibatch 24,576 (critic 49,152 with mirror) | env count | 12,288; 3,072 (critic 6,144) | Cannot be matched at 512 envs: even 1 minibatch is half the source's. **Remaining difference** |
+| Muon momentum 0.95 (Nesterov), AdamW moments for vectors, max grad norm 1.0 | gradient steps | same per step; each step sees 8× fewer samples | **Remaining difference** (follows from the batch size) |
+| Value-loss renorm (cap 100, per minibatch) | per-minibatch mean | unchanged in expectation; noisier | No scaling |
+| Advantage normalisation (whole batch, not per minibatch) | per-batch statistics | over 12,288 instead of 98,304 samples | No scaling (a statistic) |
+| Symmetry augmentation (critic only, doubles each minibatch) | per minibatch | unchanged | No scaling |
+| Terrain ladder: success EMA 0.8/0.2 per episode, up at d < 0.5 m and EMA > 0.5, down at d > 4 m | per env, per episode | per-env episodes per sample unchanged | No scaling. Envs per tile 2.56 (512 on 10 × 20) vs 6.8 (4096 on 10 × 60) is the board resource setting already recorded |
+| Initial terrain level 0–5; `init_at_random_ep_len` | once at start | unchanged | No scaling |
+| GAE horizon 24 steps, γ 0.99, λ 0.95 | per-env steps | unchanged | No scaling |
+| Episode 16 s, goal resample 16.01 s, stagnation window 5 s, termination start times 0.2/1.0 s, contact history 4, scan drift per reset, startup/reset randomization | per-env time / episode | unchanged | No scaling |
+| PPO clip 0.2, value coef 1, desired KL 0.01 | per minibatch | unchanged | No scaling |
+| Save cadence 2000 iterations (+ final) | iterations | 500 (resource flag) | Logging only; no effect on learning |
+| Evaluation | none during source training | CPU eval watcher every checkpoint | Logging only |
+| Horizon 5000 iterations / 491.5M samples | — | 20,000 iterations / 245.8M samples | **Remaining difference**: half the source's samples. Matching them needs 40,000 iterations (≈ 112 h) |
+
+**Note on the two scaling rules.** They follow the two rules as given, which differ:
+- The curricula are matched **per sample**, so they complete at 80 % of this run's
+  iterations. The source completes them at 40 % of its run, because this run has half the
+  source's samples.
+- The entropy decay is matched **per fraction of training**: the same end value after the
+  configured horizon. Per sample it decays 2× faster than the source.
+- Matching both per fraction of training would complete the curricula at iteration 8000.
+- Matching both per sample would end the entropy at 0.004 · 0.9999^2500 = 0.00312.

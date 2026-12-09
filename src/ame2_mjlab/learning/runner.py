@@ -52,6 +52,10 @@ class TeacherRunner:
         obs = env.get_observations().to(device)
         self.storage = RolloutStorage(train_cfg['num_steps_per_env'], obs, names)
         algorithm_cfg = PPOCfg(**train_cfg['algorithm']) if 'algorithm' in train_cfg else PPOCfg()
+        # Resource scaling (docs/parity.md): entropy decay per update scaled to the run's horizon.
+        from ame2_mjlab.resource_scaling import scaled_algorithm_cfg
+        algorithm_cfg = scaled_algorithm_cfg(algorithm_cfg, train_cfg.get('max_iterations', 5000))
+        self.resource_scaling = dict(ent_coef_decay=algorithm_cfg.ent_coef_decay)
         self.alg = PPO(actor, critic, self.storage, CriticReflection(self.layout), algorithm_cfg)
         self.alg.micro_batches = micro_batches   # memory only; same gradients (see PPO._update_chunked)
         self.current_learning_iteration = 0
@@ -76,7 +80,12 @@ class TeacherRunner:
             from torch.utils.tensorboard import SummaryWriter
             self.log_dir.mkdir(parents=True, exist_ok=True)
             self.writer = SummaryWriter(str(self.log_dir))
-            (self.log_dir/'run_metadata.json').write_text(json.dumps(dict(config=self.cfg, **self.metadata), indent=2))
+            from ame2_mjlab.resource_scaling import schedule_steps
+            raw_env = getattr(self.env, 'unwrapped', self.env)
+            if hasattr(raw_env, 'num_envs'):
+                self.resource_scaling['schedule_steps'] = schedule_steps(raw_env.num_envs)
+            (self.log_dir/'run_metadata.json').write_text(json.dumps(dict(config=self.cfg, resource_scaling=self.resource_scaling,
+                                                                         **self.metadata), indent=2))
             if self.wandb_project and self.wandb_run is None:
                 # Scalars only (no media). Credentials come from the user's W&B login; never printed here.
                 import wandb
@@ -84,7 +93,8 @@ class TeacherRunner:
                 self.wandb_run = wandb.init(project=self.wandb_project, name=self.wandb_name or self.log_dir.name,
                                             dir=str(self.log_dir), group=self.wandb_group or self.log_dir.name,
                                             id=self.wandb_id,
-                                            config=dict(config=self.cfg, **self.metadata), resume='allow')
+                                            config=dict(config=self.cfg, resource_scaling=self.resource_scaling,
+                                                        **self.metadata), resume='allow')
         self.alg.actor.train(); self.alg.critic.train()
         obs = self.env.get_observations().to(self.device)
         start = self.current_learning_iteration
@@ -221,7 +231,7 @@ class TeacherRunner:
                                    state['iteration']*self.cfg['num_steps_per_env'])
         if getattr(raw.cfg, 'ame2_schedules', True):
             from ame2_mjlab.mdp.curriculums import schedule
-            raw.ame2_schedule = schedule(raw.common_step_counter)
+            raw.ame2_schedule = schedule(raw.common_step_counter, raw.num_envs)
             raw.command_manager.get_term('base_pose').cone_degrees = raw.ame2_schedule['cone_degrees']
         restored = ['learning_rate', 'entropy_coef', 'common_step_counter']
         if env_state:
