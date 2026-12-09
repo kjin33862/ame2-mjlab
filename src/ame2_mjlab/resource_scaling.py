@@ -1,28 +1,31 @@
-"""Resource scaling: keep the source's schedules when the env count / horizon differ (docs/parity.md).
+"""Resource scaling: the source's training sequence compressed into the run's horizon (docs/parity.md).
 
-The source (4096 envs x 5000 iterations) keys two things to training progress that change meaning
-when the env count and iteration count change:
+Single rule: whatever the source ties to training progress is matched per fraction of training.
+The source (4096 envs x 5000 iterations) has two such quantities:
 
-- the yaw / goal-cone / map-noise curricula ramp over 24*2000 per-env steps (env.common_step_counter
-  counts env steps, not samples), i.e. over 2000*24*4096 = 196.6M samples. At N envs the same
-  sample count is reached after 24*2000*4096/N per-env steps;
-- the entropy coefficient decays by 0.9999 per update over 5000 updates (0.004 -> 0.00243). Over
+- the yaw / goal-cone / map-noise curricula ramp over 24*2000 per-env steps, i.e. over the first
+  2000 of 5000 iterations (40 % of training). Here they ramp over 40 % of ``max_iterations``
+  (24 * 0.4 * max_iterations per-env steps), independent of the env count;
+- the entropy coefficient decays by 0.9999 per update over 5000 updates (0.004 -> 0.002426). Over
   M updates the per-update factor 0.9999**(5000/M) ends at the same value.
 
-At 4096 envs x 5000 iterations both functions return exactly the source values.
+At 5000 iterations (24 steps per env per iteration) both return exactly the source values,
+whatever the env count.
 """
 from dataclasses import replace
 
-SOURCE_NUM_ENVS = 4096
 SOURCE_MAX_ITERATIONS = 5000
+SOURCE_STEPS_PER_ENV = 24
 SOURCE_SCHEDULE_STEPS = 24*2000          # per-env steps (source CurriculumCfg max_steps)
 
 
-def schedule_steps(num_envs):
-    """Per-env steps over which the yaw / goal-cone / map-noise schedules ramp at ``num_envs``."""
-    if num_envs == SOURCE_NUM_ENVS:
+def schedule_steps(max_iterations, num_steps_per_env=SOURCE_STEPS_PER_ENV):
+    """Per-env steps over which the yaw / goal-cone / map-noise schedules ramp: the same fraction
+    of training as the source (2000 / 5000 iterations)."""
+    if max_iterations == SOURCE_MAX_ITERATIONS and num_steps_per_env == SOURCE_STEPS_PER_ENV:
         return SOURCE_SCHEDULE_STEPS
-    return SOURCE_SCHEDULE_STEPS*SOURCE_NUM_ENVS/num_envs
+    fraction = SOURCE_SCHEDULE_STEPS/(SOURCE_STEPS_PER_ENV*SOURCE_MAX_ITERATIONS)   # 0.4
+    return fraction*max_iterations*num_steps_per_env
 
 
 def entropy_decay(base_decay, max_iterations):

@@ -15,21 +15,27 @@ def entropy_after(cfg, updates):
 
 
 class ScheduleScalingTest(unittest.TestCase):
-    def test_source_env_count_gives_source_schedule(self):
-        self.assertEqual(schedule_steps(4096), 24*2000)
-        self.assertEqual(schedule(24*2000, 4096), dict(yaw_limit=math.pi, cone_degrees=45., map_z_noise=.05))
-        half = schedule(24*1000, 4096)
+    def test_source_horizon_gives_source_schedule(self):
+        self.assertEqual(schedule_steps(5000), 24*2000)
+        self.assertEqual(schedule_steps(5000, 24), 48000)
+        d = schedule_steps(5000)
+        self.assertEqual(schedule(48000, d), dict(yaw_limit=math.pi, cone_degrees=45., map_z_noise=.05))
+        half = schedule(24000, d)
         self.assertAlmostEqual(half['yaw_limit'], math.pi/2)
         self.assertAlmostEqual(half['cone_degrees'], 27.5)
         self.assertAlmostEqual(half['map_z_noise'], .025)
-        self.assertEqual(schedule(0, 4096), dict(yaw_limit=0., cone_degrees=10., map_z_noise=0.))
+        self.assertEqual(schedule(0, d), dict(yaw_limit=0., cone_degrees=10., map_z_noise=0.))
+        self.assertEqual(schedule(48000), schedule(48000, d))            # default duration is the source's
 
-    def test_same_samples_same_schedule(self):
-        self.assertEqual(schedule_steps(512), 384000)
-        for samples in (0, 10_000_000, 98_304_000, 196_608_000, 300_000_000):
-            self.assertEqual(schedule(samples/4096, 4096), schedule(samples/512, 512))
-        self.assertAlmostEqual(schedule(48000, 512)['yaw_limit'], math.pi/8)
-        self.assertAlmostEqual(schedule(16000*24, 512)['yaw_limit'], math.pi)   # full at iteration 16000
+    def test_same_fraction_of_training(self):
+        d = schedule_steps(20000)
+        self.assertEqual(d, 192000)                                       # 0.4 * 20000 iterations * 24
+        self.assertEqual(schedule(8000*24, d), dict(yaw_limit=math.pi, cone_degrees=45., map_z_noise=.05))
+        self.assertLess(schedule(7999*24, d)['yaw_limit'], math.pi)
+        self.assertAlmostEqual(schedule(100*24, d)['yaw_limit'], math.pi*100/8000)
+        for fraction in (0., .1, .25, .4, .7):
+            self.assertEqual(schedule(fraction*5000*24, schedule_steps(5000)),
+                             schedule(fraction*20000*24, d))
 
 
 class EntropyScalingTest(unittest.TestCase):

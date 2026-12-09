@@ -6,10 +6,10 @@ import math
 import torch
 
 
-def schedule(step, num_envs=4096):
-    """Yaw / goal-cone / map-noise schedules; duration scaled to the env count (resource_scaling)."""
-    from ame2_mjlab.resource_scaling import schedule_steps
-    fraction = min(step/schedule_steps(num_envs), 1.)
+def schedule(step, duration=24*2000):
+    """Yaw / goal-cone / map-noise schedules over ``duration`` per-env steps (source: 24*2000; the
+    runner sets env.ame2_schedule_steps from max_iterations, see resource_scaling)."""
+    fraction = min(step/duration, 1.)
     return dict(yaw_limit=math.pi*fraction, cone_degrees=10.+35.*fraction, map_z_noise=.05*fraction)
 
 
@@ -54,7 +54,7 @@ def terrain_curriculum(env, env_ids):
     terrain.env_origins[env_ids] = terrain.terrain_origins[terrain.terrain_levels[env_ids], terrain.terrain_types[env_ids]]
     env.extras['log'].update(env.ame2_ladder.family_metrics(terrain.terrain_levels, terrain.terrain_types, terrain.column_names))
     if getattr(env.cfg, 'ame2_schedules', True):
-        env.ame2_schedule = schedule(env.common_step_counter, env.num_envs)
+        env.ame2_schedule = schedule(env.common_step_counter, getattr(env, 'ame2_schedule_steps', 24*2000))
         env.command_manager.get_term('base_pose').cone_degrees = env.ame2_schedule['cone_degrees']
         env.extras['log'].update({'Curriculum/YawLimit': env.ame2_schedule['yaw_limit'],
                                   'Curriculum/GoalConeAngle': env.ame2_schedule['cone_degrees'],

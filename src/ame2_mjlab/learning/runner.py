@@ -55,7 +55,12 @@ class TeacherRunner:
         # Resource scaling (docs/parity.md): entropy decay per update scaled to the run's horizon.
         from ame2_mjlab.resource_scaling import scaled_algorithm_cfg
         algorithm_cfg = scaled_algorithm_cfg(algorithm_cfg, train_cfg.get('max_iterations', 5000))
-        self.resource_scaling = dict(ent_coef_decay=algorithm_cfg.ent_coef_decay)
+        from ame2_mjlab.resource_scaling import schedule_steps
+        self.resource_scaling = dict(ent_coef_decay=algorithm_cfg.ent_coef_decay,
+                                     schedule_steps=schedule_steps(train_cfg.get('max_iterations', 5000),
+                                                                   train_cfg.get('num_steps_per_env', 24)))
+        if hasattr(raw, 'cfg'):
+            raw.ame2_schedule_steps = self.resource_scaling['schedule_steps']   # read by mdp.curriculums
         self.alg = PPO(actor, critic, self.storage, CriticReflection(self.layout), algorithm_cfg)
         self.alg.micro_batches = micro_batches   # memory only; same gradients (see PPO._update_chunked)
         self.current_learning_iteration = 0
@@ -80,10 +85,6 @@ class TeacherRunner:
             from torch.utils.tensorboard import SummaryWriter
             self.log_dir.mkdir(parents=True, exist_ok=True)
             self.writer = SummaryWriter(str(self.log_dir))
-            from ame2_mjlab.resource_scaling import schedule_steps
-            raw_env = getattr(self.env, 'unwrapped', self.env)
-            if hasattr(raw_env, 'num_envs'):
-                self.resource_scaling['schedule_steps'] = schedule_steps(raw_env.num_envs)
             (self.log_dir/'run_metadata.json').write_text(json.dumps(dict(config=self.cfg, resource_scaling=self.resource_scaling,
                                                                          **self.metadata), indent=2))
             if self.wandb_project and self.wandb_run is None:
@@ -231,7 +232,7 @@ class TeacherRunner:
                                    state['iteration']*self.cfg['num_steps_per_env'])
         if getattr(raw.cfg, 'ame2_schedules', True):
             from ame2_mjlab.mdp.curriculums import schedule
-            raw.ame2_schedule = schedule(raw.common_step_counter, raw.num_envs)
+            raw.ame2_schedule = schedule(raw.common_step_counter, getattr(raw, 'ame2_schedule_steps', 24*2000))
             raw.command_manager.get_term('base_pose').cone_degrees = raw.ame2_schedule['cone_degrees']
         restored = ['learning_rate', 'entropy_coef', 'common_step_counter']
         if env_state:

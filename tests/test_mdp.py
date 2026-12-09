@@ -198,7 +198,7 @@ class MdpTest(unittest.TestCase):
         term = NS(cone_degrees=10.)
         env = NS(num_envs=1, device='cpu', scene=NS(terrain=terrain, reset=lambda ids: None),
                  sim=NS(reset=lambda ids: None), episode_length_buf=torch.tensor([800]),
-                 max_episode_length=800, step_dt=.02, common_step_counter=48000*4096,  # full schedule at 1 env (resource_scaling)
+                 max_episode_length=800, step_dt=.02, common_step_counter=48000,
                  extras={'log': {}}, _sim_step_counter=3200, cfg=NS(decimation=4),
                  _manual_reset_pending=torch.zeros(1, dtype=torch.bool))
         env.ame2_ladder = TerrainLadder(1); env.ame2_ladder.success_ema[:] = .6
