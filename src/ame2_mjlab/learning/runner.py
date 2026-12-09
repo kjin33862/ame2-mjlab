@@ -32,6 +32,9 @@ class TeacherRunner:
     diagnostics = None      # logging only (ame2_mjlab.diagnostics)
     stop_on_diagnostics = False
     stop_after = None
+    wandb_name = None       # W&B run name / group / id overrides (default: the log dir name, new id)
+    wandb_group = None
+    wandb_id = None
 
     def __init__(self, env, train_cfg, log_dir=None, device='cpu', wandb_project=None, micro_batches=1,
                  diagnostics=False, stop_on_diagnostics=False, stop_after=None):
@@ -62,6 +65,8 @@ class TeacherRunner:
             from ame2_mjlab.hfield_contacts import current_hfield_contact_cap
             raw.ame2_probe = EnvProbe(raw)
             self.diagnostics = TrainingDiagnostics(env, current_hfield_contact_cap(), names)
+            from ame2_mjlab.diagnostics import TunnelStopRule
+            self.tunnel_rule = TunnelStopRule()
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
         if init_at_random_ep_len:
@@ -76,8 +81,9 @@ class TeacherRunner:
                 # Scalars only (no media). Credentials come from the user's W&B login; never printed here.
                 import wandb
                 # group = run name, so the CPU eval watcher's run sits in the same W&B group
-                self.wandb_run = wandb.init(project=self.wandb_project, name=self.log_dir.name, dir=str(self.log_dir),
-                                            group=self.log_dir.name,
+                self.wandb_run = wandb.init(project=self.wandb_project, name=self.wandb_name or self.log_dir.name,
+                                            dir=str(self.log_dir), group=self.wandb_group or self.log_dir.name,
+                                            id=self.wandb_id,
                                             config=dict(config=self.cfg, **self.metadata), resume='allow')
         self.alg.actor.train(); self.alg.critic.train()
         obs = self.env.get_observations().to(self.device)
@@ -151,10 +157,17 @@ class TeacherRunner:
                          f"tunnel_steps {scalars['Diag/all/tunnel_steps']} overflow {scalars['Diag/all/overflow_lines']}"
                          if self.diagnostics is not None else '')
                       + f" rollout_s {scalars['Perf/rollout_s']:.2f} update_s {scalars['Perf/update_s']:.2f}", flush=True)
+                if self.diagnostics is not None:
+                    self.log_tunnel_events(iteration+1)
                 if self.diagnostics is not None and self.stop_on_diagnostics:
-                    t = self.diagnostics.totals
-                    if t['tunnel_steps'] or t['overflow_lines']:
-                        raise RuntimeError(f'Stop rule: tunnelling or contact-cap overflow at iteration {iteration+1}: {t}')
+                    # Monitoring only. Contact-cap overflow: any line stops. Tunnelling: see TunnelStopRule.
+                    if scalars['Diag/all/overflow_lines']:
+                        raise RuntimeError(f'Stop rule: contact-cap overflow at iteration {iteration+1}: '
+                                           f'{scalars["Diag/all/overflow_lines"]} lines')
+                    reason = self.tunnel_rule.update(iteration+1, len(self.diagnostics.last_events),
+                                                     self.diagnostics.last_max_tunnel_depth)
+                    if reason:
+                        raise RuntimeError(f'Stop rule: {reason}; totals {self.diagnostics.totals}')
                 if self.stop_after is not None and iteration+1-start >= self.stop_after:
                     break
             if self.log_dir:
@@ -163,6 +176,65 @@ class TeacherRunner:
             if self.writer: self.writer.close()
             if self.wandb_run is not None:
                 self.wandb_run.finish(); self.wandb_run = None
+
+    def log_tunnel_events(self, iteration):
+        """One log line and one tunnel_events.jsonl row per tunnelling event (logging only)."""
+        events = self.diagnostics.last_events
+        if not events:
+            return
+        rows = []
+        for ev in events:
+            row = dict(iteration=iteration, **ev)
+            rows.append(row)
+            print(f"TUNNEL iteration {iteration} step {ev['step']} env {ev['env']} family {ev['family']} "
+                  f"column {ev['column']} level {ev['level']} body {ev['body']} depth {ev['depth']:.4f} m "
+                  f"speed {ev['speed']:.2f} m/s vz {ev['vz']:.2f} m/s geom {ev['geom']}", flush=True)
+        if self.log_dir:
+            with open(self.log_dir/'tunnel_events.jsonl', 'a') as f:
+                for row in rows:
+                    f.write(json.dumps(row)+'\n')
+
+    def env_state(self):
+        """Simulator-side training state that a continued run needs (not in the source's checkpoints)."""
+        env = getattr(self, 'env', None)
+        raw = getattr(env, 'unwrapped', env)
+        if raw is None or not hasattr(raw, 'scene'):
+            return None
+        state = dict(common_step_counter=int(raw.common_step_counter),
+                     terrain_levels=raw.scene.terrain.terrain_levels.detach().cpu())
+        if hasattr(raw, 'ame2_ladder'):
+            state['success_ema'] = raw.ame2_ladder.success_ema.detach().cpu()
+        return state
+
+    def continue_run(self, state):
+        """Continue a stopped run instead of the source's resume semantics (docs/parity.md): restore the
+        adaptive-LR scalar and entropy coefficient, the env step counter that drives the schedules, and
+        (when the checkpoint has them) the terrain ladder levels and success EMA."""
+        algorithm = state['algorithm']
+        self.alg.learning_rate = algorithm['learning_rate']
+        for group in self.alg.optimizer.param_groups:
+            group['lr'] = self.alg.learning_rate
+        self.alg.entropy_coef = algorithm['entropy_coef']
+        raw = getattr(self.env, 'unwrapped', self.env)
+        env_state = state.get('env_state')
+        raw.common_step_counter = (env_state['common_step_counter'] if env_state else
+                                   state['iteration']*self.cfg['num_steps_per_env'])
+        if getattr(raw.cfg, 'ame2_schedules', True):
+            from ame2_mjlab.mdp.curriculums import schedule
+            raw.ame2_schedule = schedule(raw.common_step_counter)
+            raw.command_manager.get_term('base_pose').cone_degrees = raw.ame2_schedule['cone_degrees']
+        restored = ['learning_rate', 'entropy_coef', 'common_step_counter']
+        if env_state:
+            terrain = raw.scene.terrain
+            terrain.terrain_levels[:] = env_state['terrain_levels'].to(terrain.terrain_levels.device)
+            terrain.env_origins[:] = terrain.terrain_origins[terrain.terrain_levels, terrain.terrain_types]
+            if 'success_ema' in env_state:
+                from ame2_mjlab.mdp.curriculums import TerrainLadder
+                raw.ame2_ladder = TerrainLadder(raw.num_envs, raw.device)
+                raw.ame2_ladder.success_ema[:] = env_state['success_ema'].to(raw.device)
+            restored += list(env_state)
+        print(f'continue_run: restored {restored}: lr {self.alg.learning_rate:.3e} entropy_coef '
+              f'{self.alg.entropy_coef:.6f} common_step_counter {raw.common_step_counter}', flush=True)
 
     def _sync_time(self):
         if str(self.device).startswith('cuda'):
@@ -197,15 +269,17 @@ class TeacherRunner:
 
     def save(self, path):
         state = dict(algorithm=self.alg.state_dict(), metadata=self.metadata,
-                     iteration=self.current_learning_iteration)
+                     iteration=self.current_learning_iteration, env_state=self.env_state())
         torch.save(state, path)
 
-    def load(self, path, **kwargs):
+    def load(self, path, continue_run=False, **kwargs):
         state = torch.load(path, map_location=self.device, weights_only=False)
         if state['metadata'] != self.metadata:
             raise ValueError('Checkpoint reward/body/joint/source metadata mismatch')
         self.alg.load_state_dict(state['algorithm'])
         self.current_learning_iteration = state['iteration']
+        if continue_run:
+            self.continue_run(state)
         return self.metadata
 
     def get_inference_policy(self, device=None):

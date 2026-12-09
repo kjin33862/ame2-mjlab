@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 import torch
 
-from ame2_mjlab.diagnostics import SurfaceMap, TrainingDiagnostics, TUNNEL_TOL, SPIKE_STEP_REWARD
+from ame2_mjlab.diagnostics import SurfaceMap, TrainingDiagnostics, TunnelStopRule, TUNNEL_TOL, SPIKE_STEP_REWARD
 from ame2_mjlab.mdp.rewards import REWARD_NAMES
 
 
@@ -78,6 +78,48 @@ class FamilyCountTest(unittest.TestCase):
         self.assertEqual(out['Diag/all/overflow_lines'], 0)
         self.assertEqual(d.totals['tunnel_steps'], 1)
         self.assertEqual(d.finish_iteration()['Diag/all/episodes'], 0)
+
+
+
+class TunnelEventTest(unittest.TestCase):
+    def probe(self, tunnel, depth, events=()):
+        return dict(tunnel=torch.tensor(tunnel), tunnel_depth=torch.tensor(depth), cap_load=torch.zeros(3),
+                    events=[dict(env=e, family='stones', column=1, level=0, body='left_ankle_roll_link',
+                                 depth=d, pos=[0., 0., 0.], speed=1., vz=-1., geom='g', geom_top_above=d)
+                            for e, d in events])
+
+    def test_one_event_per_contiguous_tunnelling_run(self):
+        os.environ['AME2_COUNT_OVERFLOW'] = '0'
+        env = NS(unwrapped=NS(scene=NS(terrain=fake_terrain()), device='cpu', num_envs=3))
+        d = TrainingDiagnostics(env, 384, list(REWARD_NAMES))
+        comp = torch.zeros(3, 23)
+        no = torch.zeros(3, dtype=torch.bool)
+        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, True, False], [0., .06, 0.], [(1, .06)])), no)
+        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, True, False], [0., .09, 0.], [(1, .09)])), no)
+        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, False, False], [0., 0., 0.])), no)
+        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, True, False], [0., .07, 0.], [(1, .07)])),
+               torch.tensor([False, True, False]))
+        # same env tunnels again in its next episode: a new event
+        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, True, False], [0., .08, 0.], [(1, .08)])), no)
+        out = d.finish_iteration()
+        self.assertEqual(out['Diag/all/tunnel_events'], 3)
+        self.assertEqual([e['depth'] for e in d.last_events], [.09, .07, .08])
+        self.assertEqual([e['step'] for e in d.last_events], [0, 3, 4])
+        self.assertAlmostEqual(d.last_max_tunnel_depth, .09, places=6)
+        self.assertEqual(out['Diag/all/tunnel_steps'], 4)
+
+    def test_stop_rule(self):
+        r = TunnelStopRule()
+        self.assertIsNone(r.update(1, 1, .06))
+        self.assertIsNone(r.update(50, 2, .1))
+        self.assertIsNotNone(r.update(100, 1, .07))          # 4 events in iterations 1..100
+        r = TunnelStopRule()
+        self.assertIsNone(r.update(1, 3, .06))
+        self.assertIsNone(r.update(101, 3, .06))             # iteration 1 left the window
+        self.assertIsNone(r.update(150, 0, 0.))
+        self.assertIsNotNone(r.update(200, 1, .06))          # 3 (it. 101) + 1 within 101..200
+        self.assertIsNotNone(TunnelStopRule().update(7, 1, .21))   # one deep event
+        self.assertIsNone(TunnelStopRule().update(7, 1, .2))
 
 
 if __name__ == '__main__':

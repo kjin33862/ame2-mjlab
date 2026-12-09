@@ -21,6 +21,14 @@ to them. The maps are ray-cast from the native board once at build time
 (terrains/native.surface_grid). It is checked on the state before resets, so terminal steps
 are included.
 
+Tunnelling events: an event starts at the first tunnelling step of an env and lasts while the env keeps
+tunnelling (it ends when the env stops tunnelling or its episode ends). Each event is recorded with
+its env, family, column, tile level, the deepest body, its depth, the body's speed at that step
+(impact speed and vertical velocity) and the terrain geom above the body (the geom it entered:
+first terrain hit of a ray cast up from the body, on a CPU copy of the static board).
+``TunnelStopRule`` turns them into the run's stop rule (one event deeper than 0.2 m, or more than 3
+events within any 100 iterations).
+
 Contact-cap overflows: the backend only printf's them, without ids. ``OverflowCounter`` counts
 those lines exactly from this process's stdout (and drops them from the log). Per family, the
 cap load estimate counts, for every robot collision geom, the surface-map cells inside its
@@ -174,6 +182,59 @@ class EnvProbe:
         self.data = env.sim.data
         self.robot = robot
         self.keep_state = False          # diagnosis scripts: also return pre-reset qpos and body positions
+        self.body_names = list(robot.body_names)
+        self.terrain = terrain
+        self.mj_model = m
+        self._board = None               # CPU MjData of the static board (built at the first event)
+
+    def _board_data(self):
+        """CPU MjData with the robot parked far below the board: only terrain geoms can be hit."""
+        if self._board is None:
+            import mujoco
+            m = self.mj_model
+            d = mujoco.MjData(m)
+            for j in range(m.njnt):
+                if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
+                    d.qpos[m.jnt_qposadr[j]+2] = -1e4
+            mujoco.mj_kinematics(m, d)
+            self._board = d
+        return self._board
+
+    def entered_geom(self, pos):
+        """Terrain geom the point is inside: the first geom hit by a ray cast up from the point
+        (from inside a solid the ray exits through its top). Returns (name, distance to the hit)."""
+        import mujoco
+        m, d = self.mj_model, self._board_data()
+        geomid = np.array([-1], np.int32)
+        groups = np.array([1, 0, 0, 0, 0, 0], np.uint8)      # terrain geoms are group 0
+        dist = mujoco.mj_ray(m, d, np.asarray(pos, np.float64), np.array([0., 0., 1.]), groups, 1, -1, geomid)
+        g = int(geomid[0])
+        if g < 0:
+            return None, None
+        name = m.geom(g).name or f'geom{g}'
+        return name, float(dist)
+
+    def events(self, below, tunnel):
+        """Details of each tunnelling env at this step (rare: only computed when something tunnels)."""
+        ids = torch.nonzero(tunnel).flatten().tolist()
+        if not ids:
+            return []
+        depth, body = below.max(-1)
+        pos = self.robot.data.body_link_pos_w
+        vel = self.robot.data.body_link_lin_vel_w
+        levels = self.terrain.terrain_levels
+        out = []
+        for e in ids:
+            b = int(body[e])
+            p = pos[e, b].detach().to('cpu', torch.float64).numpy()
+            v = vel[e, b].detach().to('cpu', torch.float64).numpy()
+            col = int(self.env_column[e])
+            geom, geom_dist = self.entered_geom(p)
+            out.append(dict(env=e, family=self.terrain.column_names[col], column=col, level=int(levels[e]),
+                            body=self.body_names[b], depth=float(depth[e]), pos=[round(float(x), 4) for x in p],
+                            speed=float(np.linalg.norm(v)), vz=float(v[2]), geom=geom,
+                            geom_top_above=geom_dist))
+        return out
 
     @torch.no_grad()
     def __call__(self):
@@ -190,7 +251,8 @@ class EnvProbe:
         cells = ((h >= lowest_point) & self.in_footprint[None] & inside[..., None]).sum(-1).float()
         load = (cells*self.prisms_per_cell[self.env_column][:, None]).amax(-1)
         dev = self.out_device
-        out = dict(tunnel=tunnel.to(dev), tunnel_depth=below.amax(-1).to(dev), cap_load=load.to(dev))
+        out = dict(tunnel=tunnel.to(dev), tunnel_depth=below.amax(-1).to(dev), cap_load=load.to(dev),
+                   events=self.events(below, tunnel))
         if self.keep_state:
             out.update(qpos=torch.as_tensor(self.data.qpos).clone(), body_pos=pos.to(dev))
         return out
@@ -213,7 +275,11 @@ class TrainingDiagnostics:
         self.ep_spike = torch.zeros(n, dtype=torch.bool, device=raw.device)
         self.ep_tunnel = torch.zeros(n, dtype=torch.bool, device=raw.device)
         self.overflow = OverflowCounter() if os.environ.get('AME2_COUNT_OVERFLOW', '1') == '1' else None
-        self.totals = dict(tunnel_episodes=0, tunnel_steps=0, overflow_lines=0)
+        self.totals = dict(tunnel_episodes=0, tunnel_steps=0, tunnel_events=0, overflow_lines=0)
+        self.open_events = {}            # env -> its current tunnelling event (dict, depth updated in place)
+        self.last_events = []            # events started in the last finished iteration
+        self.last_max_tunnel_depth = 0.  # deepest tunnelling step in the last finished iteration
+        self.step_in_iteration = 0
         self._reset_iteration()
 
     def _reset_iteration(self):
@@ -224,6 +290,9 @@ class TrainingDiagnostics:
         self.max_cap_load = torch.zeros(F, device=self.env_family.device)
         self.max_tunnel_depth = torch.full((F,), -float('inf'), device=self.env_family.device)
         self.spike_jpl = []
+        self.events = []
+        self.max_step_depth = 0.
+        self.step_in_iteration = 0
 
     def step(self, extras, dones):
         probe = extras.get('ame2_probe')
@@ -241,6 +310,8 @@ class TrainingDiagnostics:
             self.it['cap_risk_steps'].index_add_(0, fam, (probe['cap_load'] >= self.cap).long())
             self.max_cap_load.scatter_reduce_(0, fam, probe['cap_load'], 'amax')
             self.max_tunnel_depth.scatter_reduce_(0, fam, probe['tunnel_depth'], 'amax')
+            self._track_events(probe)
+        self.step_in_iteration += 1
         done = dones.bool()
         if done.any():
             f = fam[done]
@@ -251,6 +322,24 @@ class TrainingDiagnostics:
             self.it['spike_tunnel'].index_add_(0, f, (self.ep_spike & self.ep_tunnel)[done].long())
             self.ep_spike[done] = False
             self.ep_tunnel[done] = False
+            for e in torch.nonzero(done).flatten().tolist():
+                self.open_events.pop(e, None)
+
+    def _track_events(self, probe):
+        tunnel = probe['tunnel']
+        details = {ev['env']: ev for ev in probe.get('events', [])}
+        if tunnel.any():
+            self.max_step_depth = max(self.max_step_depth, probe['tunnel_depth'][tunnel].max().item())
+        for e in list(self.open_events):
+            if not bool(tunnel[e]):
+                del self.open_events[e]                 # stopped tunnelling: the event is over
+        for e, ev in details.items():
+            if e in self.open_events:
+                self.open_events[e]['depth'] = max(self.open_events[e]['depth'], ev['depth'])
+            else:
+                ev = dict(ev, step=self.step_in_iteration)
+                self.open_events[e] = ev
+                self.events.append(ev)
 
     def finish_iteration(self):
         """Scalars for this iteration; also resets the per-iteration counters."""
@@ -272,6 +361,33 @@ class TrainingDiagnostics:
                 out[f'Diag/{f}/overflow_lines_attributed'] = overflow if counts['cap_risk_steps'][k] else 0
         self.totals['tunnel_episodes'] += sum(counts['tunnel_episodes'])
         self.totals['tunnel_steps'] += sum(counts['tunnel_steps'])
+        self.totals['tunnel_events'] += len(self.events)
         self.totals['overflow_lines'] += overflow
+        out['Diag/all/tunnel_events'] = len(self.events)
+        out['Diag/all/max_tunnel_step_depth_m'] = self.max_step_depth
+        self.last_events = self.events
+        self.last_max_tunnel_depth = self.max_step_depth
         self._reset_iteration()
         return out
+
+
+class TunnelStopRule:
+    """Stop rule on tunnelling events (monitoring only): stop if one tunnelling step is deeper than
+    ``max_depth``, or if more than ``max_events`` events started within any ``window`` consecutive
+    iterations. Events are logged either way."""
+
+    def __init__(self, max_depth=.2, max_events=3, window=100):
+        self.max_depth, self.max_events, self.window = max_depth, max_events, window
+        self.history = []                # (iteration, events started in it)
+
+    def update(self, iteration, num_events, max_step_depth):
+        if num_events:
+            self.history.append((iteration, num_events))
+        self.history = [(i, n) for i, n in self.history if i > iteration-self.window]
+        if max_step_depth > self.max_depth:
+            return f'tunnelling deeper than {self.max_depth} m ({max_step_depth:.3f} m) at iteration {iteration}'
+        recent = sum(n for _, n in self.history)
+        if recent > self.max_events:
+            return (f'{recent} tunnelling events within {self.window} iterations (iterations '
+                    f'{self.history[0][0]}-{iteration}; limit {self.max_events})')
+        return None

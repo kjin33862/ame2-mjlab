@@ -194,6 +194,8 @@ def main():
     ap.add_argument('--pause-s', type=float, default=30.)
     ap.add_argument('--wandb-project', default='ame2-mjlab')
     ap.add_argument('--wandb-id', default=None, help='resume this W&B eval run (after a watcher restart)')
+    ap.add_argument('--wandb-name', default=None, help='W&B eval run name (default: <run dir>_eval)')
+    ap.add_argument('--wandb-group', default=None, help='W&B group (default: the run dir name)')
     ap.add_argument('--once', default=None, help='evaluate this checkpoint once and exit (test)')
     args = ap.parse_args()
     import torch
@@ -209,7 +211,8 @@ def main():
     wb = None
     if args.wandb_project and not args.once:
         import wandb
-        wb = wandb.init(project=args.wandb_project, name=f'{run_dir.name}_eval', group=run_dir.name,
+        wb = wandb.init(project=args.wandb_project, name=args.wandb_name or f'{run_dir.name}_eval',
+                        group=args.wandb_group or run_dir.name,
                         job_type='eval', dir=str(out_dir), resume='allow', id=args.wandb_id,
                         config=dict(families=FAMILIES, rows=ROWS, per_tile=args.per_tile, stones=args.stones))
     print('eval watcher ready', run_dir, flush=True)

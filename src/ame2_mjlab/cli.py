@@ -93,6 +93,14 @@ def train():
     p.add_argument('--board-cols', type=int, default=None,
                    help='resource setting: number of terrain columns (column realizations of the same family '
                         'distribution; default 60 as in the source; docs/parity.md)')
+    p.add_argument('--continue-run', action='store_true',
+                   help='with --resume: continue the stopped run (restore LR scalar, entropy coefficient, schedule '
+                        'step counter and, if saved, terrain ladder) instead of the source resume (docs/parity.md)')
+    p.add_argument('--max-init-terrain-level', type=int, default=None,
+                   help='initial terrain level range 0..N (default 5 as in the source)')
+    p.add_argument('--wandb-name', default=None, help='W&B run name (default: the log dir name)')
+    p.add_argument('--wandb-group', default=None, help='W&B group (default: the log dir name)')
+    p.add_argument('--wandb-id', default=None, help='W&B run id to resume (default: a new run)')
     p.add_argument('--stones', choices=('hfield', 'box', 'mesh'), default='hfield',
                    help='stones terrain representation (simulator adaptation; see docs/parity.md)')
     args = p.parse_args()
@@ -121,13 +129,18 @@ def train():
     set_stones(env_cfg, args.stones)
     if args.board_cols is not None:
         env_cfg.scene.terrain.source_cfg.num_cols = args.board_cols
+    if args.max_init_terrain_level is not None:
+        env_cfg.scene.terrain.max_init_terrain_level = args.max_init_terrain_level
+    if args.continue_run and not args.resume:
+        raise SystemExit('--continue-run needs --resume')
     env = RslRlVecEnvWrapper(Ame2Env(env_cfg, device=args.device), clip_actions=100.)
     try:
         log_dir = args.log_dir or Path('logs/ame2')/datetime.now().strftime('%Y%m%d_%H%M%S')
         runner = TeacherRunner(env, run.to_dict(), str(log_dir), args.device, wandb_project=args.wandb_project,
                                micro_batches=args.micro_batches, diagnostics=args.diagnostics,
                                stop_on_diagnostics=args.stop_on_diagnostics, stop_after=args.stop_after)
-        if args.resume: runner.load(args.resume)
+        runner.wandb_name, runner.wandb_group, runner.wandb_id = args.wandb_name, args.wandb_group, args.wandb_id
+        if args.resume: runner.load(args.resume, continue_run=args.continue_run)
         runner.learn(run.max_iterations, init_at_random_ep_len=True)
     finally:
         env.close()

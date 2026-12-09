@@ -626,3 +626,37 @@ Audit CPU result (2026-12-07): full suite **72 passed, no skips**, 63.996 s;
 focused Muon tests **3 passed**, including serialized state/identical next step.
 Frozen sync succeeded and the lock is unchanged. See docs/validation.md for the
 CPU-only command. No claim is made about the occupied lab GPU.
+
+## Tunnelling stop rule and run continuation (2026-12-08; monitoring and resume only)
+
+**Why:** the Muon lab run (`lab_muon_c20_B512_20261207_161433`) stopped at iteration 3638 on the
+old rule "stop at any tunnelling step". It was one step on a beam tile: a body 0.0501 m below the
+surface, just over the 0.05 m detection tolerance (`TUNNEL_TOL`). The deepest beam reading over
+the previous 3637 iterations was 0.0492 m.
+
+**Stop rule (monitoring only; no effect on learning).** These stops are unchanged: NaN/inf
+transitions, OOM, and any contact-cap overflow line.
+- Every tunnelling event is logged as a `TUNNEL ...` line in the training log, a row in
+  `<log dir>/tunnel_events.jsonl`, and `Diag/all/tunnel_events` / `Diag/all/max_tunnel_step_depth_m`.
+- An event is an env's contiguous run of tunnelling steps within one episode. It records:
+  env, family, column, tile level, deepest body, its depth, its speed and vertical velocity,
+  and the terrain geom it entered (first terrain hit of a ray cast up from the body, on a CPU
+  copy of the static board).
+- The run stops only if one tunnelling step is deeper than 0.2 m, or if more than 3 events
+  start within any 100 iterations (`diagnostics.TunnelStopRule`).
+- The window starts empty when a process starts, including a continued run.
+
+**`--continue-run` (opt-in, with `--resume`).**
+- It continues a stopped run as if it had not stopped. It restores:
+  - the adaptive-LR scalar and the entropy coefficient (the default resume keeps the
+    source semantics in the table above);
+  - the env step counter that drives the yaw / goal-cone / map-noise schedules (from the
+    checkpoint, or iteration × steps per env);
+  - the terrain ladder levels and success EMA, when the checkpoint has them.
+- Checkpoints now also save `env_state` (step counter, terrain levels, success EMA).
+- Checkpoints saved before this change have no ladder state. For them,
+  `--max-init-terrain-level 0` starts every env at level 0, where nearly all envs were at
+  iteration 3500 (family means: rough 1.2, boxes 1.9, obstacles 2.0, all others ≤ 0.04). The
+  ladder then promotes from there.
+- This deviates from the source's resume semantics, and it is used only for the continuation
+  of that lab run.
