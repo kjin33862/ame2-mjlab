@@ -661,6 +661,25 @@ transitions, OOM, and any contact-cap overflow line.
 - This deviates from the source's resume semantics, and it is used only for the continuation
   of that lab run.
 
+### Exact tunnelling test (2026-12-09; monitoring only)
+
+Run lab_muon_frac_c20_B512_20261208_171114 stopped at iteration 4703 on the depth rule: a
+left_shoulder_pitch_link 1.373 m "deep" on a level-0 stones tile, falling at 1.5 m/s. On the
+rebuilt board the point lies in no solid: it is 0.33 m below the underside of the tile's start
+platform (a 1.4 x 1.4 x 1 m box, z -1.0..0.0, with an hfield of the same footprint whose base
+ends at -0.996), with nothing beneath it - the robot fell into the open void below the platform.
+The surface map counts an hfield cell as solid down to -inf, so the depth was a detector false
+positive, not a physics penetration.
+
+Tunnelling is now confirmed against the actual collision geometry (`diagnostics.TerrainSolids`):
+a body counts only if its link origin is inside a static terrain geom (box: point-in-box in the
+box frame; hfield: inside its xy extent, below the interpolated surface, above its base), with
+depth = distance to the geom's nearest face. The surface map stays as the pre-filter (map depth
+> TUNNEL_TOL), so the exact test (0.4 ms per point) runs only on the points the old detector
+flagged. The board's static collision geoms are boxes (22,077) and hfields (312); any other type
+raises at build time. Re-checked events: 4703 -> not inside any solid; 4072 (beam ankle, map
+depth 0.0507) -> inside the beam box but 0.049 m deep, below TUNNEL_TOL. Stop rules unchanged.
+
 ## Resource scaling: the source's training sequence compressed into 20,000 iterations (2026-12-08)
 
 **Rule:** whatever the source ties to training progress is matched **per fraction of training**.

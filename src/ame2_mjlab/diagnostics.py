@@ -12,20 +12,24 @@ Per iteration, by terrain family (the env's board column family):
                   spikes without tunnelling (wedging or other)
 - cap_risk_steps  env steps whose contact-cap load estimate reaches the cap (see below)
 
-Tunnelling: a robot body's link origin lies inside solid terrain, more than TUNNEL_TOL below the
-lowest native surface within +-1 cell (0.05 m cells, so +-0.075 m) of its xy and above the
-underside of the top solid there. Under an hfield everything counts (nothing may lie beneath
-one); under a box only the box itself (pallet slats and other floating boxes have open space
-below). Cells without terrain (source voids, off the board) never count, nor does anything next
-to them. The maps are ray-cast from the native board once at build time
-(terrains/native.surface_grid). It is checked on the state before resets, so terminal steps
-are included.
+Tunnelling: a robot body's link origin lies inside a static terrain collision geom by more than
+TUNNEL_TOL (depth = distance to the geom's nearest face). Two stages:
+
+1. pre-filter (fast, all bodies): the point lies more than TUNNEL_TOL below the lowest native surface within +-1 cell
+   (0.05 m cells, so +-0.075 m) of its xy and above the underside of the top solid there (under
+   an hfield the map counts everything as solid; cells without terrain never count). The maps
+   are ray-cast from the native board once at build time (terrains/native.surface_grid).
+2. exact test (``TerrainSolids``, only the pre-filtered points): box - point-in-box in the box
+   frame; hfield - inside its xy extent, below the interpolated surface and above its base.
+   Open space under a floating solid (e.g. the void below a stones tile's start platform, which
+   the map counted as solid down to -inf) does not count.
+
+It is checked on the state before resets, so terminal steps are included.
 
 Tunnelling events: an event starts at the first tunnelling step of an env and lasts while the env keeps
 tunnelling (it ends when the env stops tunnelling or its episode ends). Each event is recorded with
 its env, family, column, tile level, the deepest body, its depth, the body's speed at that step
-(impact speed and vertical velocity) and the terrain geom above the body (the geom it entered:
-first terrain hit of a ray cast up from the body, on a CPU copy of the static board).
+(impact speed and vertical velocity) and the terrain geom it is inside (from the exact test).
 ``TunnelStopRule`` turns them into the run's stop rule (one event deeper than 0.2 m, or more than 3
 events within any 100 iterations).
 
@@ -149,6 +153,89 @@ class SurfaceMap:
         return torch.where(inside, low-pos[..., 2], torch.full_like(low, -float('inf')))
 
 
+class TerrainSolids:
+    """Exact point-in-solid test against the static terrain collision geoms (boxes and hfields).
+
+    Built from a MjModel and a MjData whose static geoms are posed (geom_xpos / geom_xmat).
+    ``depth(p)`` returns (depth, geom) for the containing geom with the largest depth (distance from
+    the point to that geom's nearest face), or (-inf, -1) if the point is in no solid."""
+
+    def __init__(self, m, d):
+        import mujoco
+        static = (m.body_weldid[m.geom_bodyid] == 0) & ((m.geom_contype != 0) | (m.geom_conaffinity != 0))
+        box = np.where(static & (m.geom_type == mujoco.mjtGeom.mjGEOM_BOX))[0]
+        hf = np.where(static & (m.geom_type == mujoco.mjtGeom.mjGEOM_HFIELD))[0]
+        other = np.where(static)[0]
+        other = other[~np.isin(other, np.concatenate((box, hf)))]
+        if len(other):
+            raise ValueError(f'static terrain geom types without an exact test: {sorted(set(m.geom_type[other].tolist()))}')
+        self.box_ids = box
+        self.box_pos = np.array(d.geom_xpos[box], np.float64)
+        self.box_rot = np.array(d.geom_xmat[box], np.float64).reshape(-1, 3, 3)
+        self.box_half = np.array(m.geom_size[box], np.float64)
+        self.box_ext = np.einsum('gij,gj->gi', np.abs(self.box_rot), self.box_half)     # world AABB half-extents
+        self.hf_ids = hf
+        self.hf_pos = np.array(d.geom_xpos[hf], np.float64)
+        self.hf_rot = np.array(d.geom_xmat[hf], np.float64).reshape(-1, 3, 3)
+        self.hf_size, self.hf_data = [], []
+        for g in hf:
+            h = m.geom_dataid[g]
+            nrow, ncol, adr = m.hfield_nrow[h], m.hfield_ncol[h], m.hfield_adr[h]
+            self.hf_size.append(np.array(m.hfield_size[h], np.float64))                   # rx, ry, elevation, base
+            self.hf_data.append(np.array(m.hfield_data[adr:adr+nrow*ncol], np.float64).reshape(nrow, ncol))
+        self.hf_size = np.array(self.hf_size).reshape(-1, 4)
+        corners = np.stack((self.hf_size[:, 0], self.hf_size[:, 1], np.maximum(self.hf_size[:, 2], self.hf_size[:, 3])), -1)
+        self.hf_ext = np.einsum('gij,gj->gi', np.abs(self.hf_rot), corners) if len(hf) else np.zeros((0, 3))
+
+    @staticmethod
+    def hfield_height(data, rx, ry, x, y):
+        """Normalized height at local (x, y): bilinear in the grid (rows along y, columns along x)."""
+        nrow, ncol = data.shape
+        c = np.clip((x+rx)/(2*rx)*(ncol-1), 0, ncol-1)
+        r = np.clip((y+ry)/(2*ry)*(nrow-1), 0, nrow-1)
+        c0, r0 = min(int(c), ncol-2) if ncol > 1 else 0, min(int(r), nrow-2) if nrow > 1 else 0
+        fc, fr = c-c0, r-r0
+        c1, r1 = min(c0+1, ncol-1), min(r0+1, nrow-1)
+        return ((1-fr)*((1-fc)*data[r0, c0]+fc*data[r0, c1]) + fr*((1-fc)*data[r1, c0]+fc*data[r1, c1]))
+
+    def depth(self, p):
+        p = np.asarray(p, np.float64)
+        best, geom = -np.inf, -1
+        near = np.nonzero(np.all(np.abs(p-self.box_pos) <= self.box_ext, axis=1))[0]
+        for k in near:
+            local = self.box_rot[k].T@(p-self.box_pos[k])
+            margin = self.box_half[k]-np.abs(local)
+            if np.all(margin >= 0) and margin.min() > best:
+                best, geom = float(margin.min()), int(self.box_ids[k])
+        near = np.nonzero(np.all(np.abs(p-self.hf_pos) <= self.hf_ext, axis=1))[0] if len(self.hf_ids) else []
+        for k in near:
+            rx, ry, elev, base = self.hf_size[k]
+            x, y, z = self.hf_rot[k].T@(p-self.hf_pos[k])
+            if abs(x) > rx or abs(y) > ry or z < -base:
+                continue
+            top = elev*self.hfield_height(self.hf_data[k], rx, ry, x, y)
+            if z > top:
+                continue
+            margin = min(top-z, z+base, rx-abs(x), ry-abs(y))
+            if margin > best:
+                best, geom = float(margin), int(self.hf_ids[k])
+        return best, geom
+
+
+def exact_depths(map_depth, pos, solids):
+    """Second stage: exact depths for the points the surface map flags (map_depth > TUNNEL_TOL, the old
+    detector's threshold, so the exact test runs only as often as the old detector fired).
+    Returns (depth (N, B) with -inf where not inside a solid, {(env, body): geom})."""
+    depth = torch.full_like(map_depth, -float('inf'))
+    geoms = {}
+    for e, b in torch.nonzero(map_depth > TUNNEL_TOL).tolist():
+        d, g = solids.depth(pos[e, b].double().numpy())
+        if g >= 0:
+            depth[e, b] = d
+            geoms[(e, b)] = g
+    return depth, geoms
+
+
 class EnvProbe:
     """Per-env tunnelling flags and contact-cap load, computed by the env before resets."""
 
@@ -185,10 +272,12 @@ class EnvProbe:
         self.body_names = list(robot.body_names)
         self.terrain = terrain
         self.mj_model = m
-        self._board = None               # CPU MjData of the static board (built at the first event)
+        self._board = None               # CPU MjData of the static board
+        self.solids = TerrainSolids(m, self._board_data())
+        self._geoms = {}
 
     def _board_data(self):
-        """CPU MjData with the robot parked far below the board: only terrain geoms can be hit."""
+        """CPU MjData of the board (static geoms posed; the robot parked far below it)."""
         if self._board is None:
             import mujoco
             m = self.mj_model
@@ -199,20 +288,6 @@ class EnvProbe:
             mujoco.mj_kinematics(m, d)
             self._board = d
         return self._board
-
-    def entered_geom(self, pos):
-        """Terrain geom the point is inside: the first geom hit by a ray cast up from the point
-        (from inside a solid the ray exits through its top). Returns (name, distance to the hit)."""
-        import mujoco
-        m, d = self.mj_model, self._board_data()
-        geomid = np.array([-1], np.int32)
-        groups = np.array([1, 0, 0, 0, 0, 0], np.uint8)      # terrain geoms are group 0
-        dist = mujoco.mj_ray(m, d, np.asarray(pos, np.float64), np.array([0., 0., 1.]), groups, 1, -1, geomid)
-        g = int(geomid[0])
-        if g < 0:
-            return None, None
-        name = m.geom(g).name or f'geom{g}'
-        return name, float(dist)
 
     def events(self, below, tunnel):
         """Details of each tunnelling env at this step (rare: only computed when something tunnels)."""
@@ -229,17 +304,19 @@ class EnvProbe:
             p = pos[e, b].detach().to('cpu', torch.float64).numpy()
             v = vel[e, b].detach().to('cpu', torch.float64).numpy()
             col = int(self.env_column[e])
-            geom, geom_dist = self.entered_geom(p)
+            g = self._geoms.get((e, b), -1)
+            geom = (self.mj_model.geom(g).name or f'geom{g}') if g >= 0 else None
             out.append(dict(env=e, family=self.terrain.column_names[col], column=col, level=int(levels[e]),
                             body=self.body_names[b], depth=float(depth[e]), pos=[round(float(x), 4) for x in p],
                             speed=float(np.linalg.norm(v)), vz=float(v[2]), geom=geom,
-                            geom_top_above=geom_dist))
+                            map_depth=float(self._map_depth[e, b])))
         return out
 
     @torch.no_grad()
     def __call__(self):
         pos = self.robot.data.body_link_pos_w.to('cpu', torch.float32)           # (N, B, 3) robot bodies
-        below = self.map.depth_in_solid(pos)                                     # (N, B)
+        self._map_depth = self.map.depth_in_solid(pos)                            # (N, B) pre-filter
+        below, self._geoms = exact_depths(self._map_depth, pos, self.solids)      # exact, flagged points only
         tunnel = (below > TUNNEL_TOL).any(-1)
         # contact-cap load estimate per env (max over geoms)
         gpos = self.data.geom_xpos[:, self.geom_ids].to('cpu', torch.float32)    # (N, G, 3)
