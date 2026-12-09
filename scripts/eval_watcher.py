@@ -219,7 +219,7 @@ def main():
         results = out_dir/'results.jsonl'
         for line in (results.read_text().splitlines() if results.exists() else []):
             row = json.loads(line)
-            if row['iteration'] >= wb.step:
+            if row['iteration'] >= max(wb.step, wb.starting_step):   # next step the server accepts
                 print('re-logging eval', row['iteration'], flush=True)
                 log_eval(wb, row.pop('iteration'), row)
     print('eval watcher ready', run_dir, flush=True)
