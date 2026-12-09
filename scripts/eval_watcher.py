@@ -215,6 +215,13 @@ def main():
                         group=args.wandb_group or run_dir.name,
                         job_type='eval', dir=str(out_dir), resume='allow', id=args.wandb_id,
                         config=dict(families=FAMILIES, rows=ROWS, per_tile=args.per_tile, stones=args.stones))
+        # Re-log evals whose rows never reached W&B (an uncommitted row is lost when the process stops).
+        results = out_dir/'results.jsonl'
+        for line in (results.read_text().splitlines() if results.exists() else []):
+            row = json.loads(line)
+            if row['iteration'] >= wb.step:
+                print('re-logging eval', row['iteration'], flush=True)
+                log_eval(wb, row.pop('iteration'), row)
     print('eval watcher ready', run_dir, flush=True)
     while True:
         if args.once:
@@ -235,20 +242,27 @@ def main():
         if args.once:
             return
         if wb is not None:
-            import wandb
-            log = {'eval/iteration': it, 'eval/eval_s': res['eval_s'], 'eval/paused_s': res['paused_s']}
-            for fam, vals in res['per_family'].items():
-                for k, v in vals.items():
-                    log[f'eval/{fam}/{k}'] = v
-            for t in res['per_tile']:
-                for k in ('success', 'final_distance', 'fall'):
-                    log[f'eval_tile/{t["family"]}_{t["tile"]}/{k}'] = t[k]
-            for key, path in res['videos'].items():
-                # caption: W&B names media files with the previous logged step, so state the checkpoint
-                log[f'video/{key}'] = wandb.Video(path, format='mp4', caption=f'model_{it} {key}')
-            wb.log(log, step=it)
+            log_eval(wb, it, res)
         evaluated.append(ckpt.name)
         done_file.write_text(json.dumps(evaluated))
+
+
+def log_eval(wb, it, res):
+    """One W&B row per checkpoint at step = iteration. commit=True: with an explicit step, wandb.log
+    otherwise holds the row until a later step is logged, so the newest eval stayed invisible (and
+    was lost if the watcher stopped)."""
+    import wandb
+    log = {'eval/iteration': it, 'eval/eval_s': res['eval_s'], 'eval/paused_s': res['paused_s']}
+    for fam, vals in res['per_family'].items():
+        for k, v in vals.items():
+            log[f'eval/{fam}/{k}'] = v
+    for t in res['per_tile']:
+        for k in ('success', 'final_distance', 'fall'):
+            log[f'eval_tile/{t["family"]}_{t["tile"]}/{k}'] = t[k]
+    for key, path in res['videos'].items():
+        # caption: the media file name carries the previous step, so state the checkpoint
+        log[f'video/{key}'] = wandb.Video(path, format='mp4', caption=f'model_{it} {key}')
+    wb.log(log, step=it, commit=True)
 
 
 if __name__ == '__main__':
