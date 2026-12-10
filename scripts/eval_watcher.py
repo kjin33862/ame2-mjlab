@@ -15,6 +15,10 @@ group (`<run>_eval`, same project):
   success rate (at the end of the episode the goal is within 0.5 m and 0.5 rad, the
   source's at-goal test), final goal distance, fall rate (early_gravity, early_hip_acc or
   early_illegal_contact), and termination counts;
+- gait quality per tile over the moving part of every env's episode (ame2_mjlab.gait_metrics):
+  speed toward the goal, step length, cadence, swing-foot clearance, torso pitch and the
+  two-foot-landing fraction (touchdowns from foot contact force > 1 N); per family the mean of
+  its tiles, logged next to success/fall;
 - one video per tile of the tile's best episode: the env that reached the goal earliest among
   the successful ones, else the env with the smallest final goal distance. Every env's qpos is
   kept in CPU memory every 2 steps during the eval; only the chosen env is replayed and
@@ -114,6 +118,7 @@ def _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
     from ame2_mjlab.tasks.g1.rl_cfg import run_config
     from ame2_mjlab.learning.runner import TeacherRunner
     from ame2_mjlab.mdp.terminations import TERMINATION_NAMES
+    from ame2_mjlab import gait_metrics as gm
     from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
     wrapped = RslRlVecEnvWrapper(env, clip_actions=100.)
     runner = TeacherRunner(wrapped, run_config('lab').to_dict(), device='cpu')
@@ -131,6 +136,14 @@ def _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
     reason = ['']*n
     qpos_log = []                                          # [frame][env, nq] on CPU, every 2 steps (25 fps)
     alive_log = []
+    # gait metrics (all envs, every step, CPU): state before the step, foot contacts of the step
+    robot = env.scene['robot']
+    sensor = env.scene['contacts']
+    snames = [nm.split('/')[-1] for nm in sensor.primary_names]
+    foot_s = [snames.index('left_ankle_roll_link'), snames.index('right_ankle_roll_link')]
+    foot_b = [robot.body_names.index('left_ankle_roll_link'), robot.body_names.index('right_ankle_roll_link')]
+    torso_b = robot.body_names.index('torso_link')
+    g_alive, g_root, g_vel, g_feet, g_quat, g_contact = [], [], [], [], [], []
     steps = min(int(env.max_episode_length)+2, args.max_steps or 10**9)
     t_eval = time.time(); paused = 0.
     with torch.inference_mode():
@@ -139,7 +152,13 @@ def _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
             dist, head = cmd[:, :2].norm(dim=1), cmd[:, 3].abs()
             reached = (dist < .5) & (head < .5) & ~done_once & (first_at_goal < 0)
             first_at_goal[reached] = t
+            d_ = robot.data
+            g_alive.append((~done_once).numpy().copy()); g_root.append(d_.root_link_pos_w.numpy().copy())
+            g_vel.append(d_.root_link_lin_vel_w[:, :2].numpy().copy()); g_feet.append(d_.body_link_pos_w[:, foot_b].numpy().copy())
+            g_quat.append(d_.body_link_quat_w[:, torso_b].numpy().copy())
             obs, _, dones, extras = wrapped.step(policy(obs))
+            # force history [env, body, substep, 3], index 0 = most recent -> chronological
+            g_contact.append((sensor.data.force_history[:, foot_s].norm(dim=-1) > 1.).flip(-1).numpy().copy())
             flags = env.termination_manager
             ep_steps[~done_once] += 1
             for e in torch.nonzero(dones.bool() & ~done_once).flatten().tolist():
@@ -159,6 +178,7 @@ def _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
         live = ~done_once
         final_d[live], final_h[live] = cmd[live, :2].norm(dim=1), cmd[live, 3].abs()
     t_sim = time.time()-t_eval
+    gait_env = gait_sums(env, goal_pos, g_alive, g_root, g_vel, g_feet, g_quat, g_contact)
     rows, per_tile, best = {}, [], []
     for k, (fam, name, row, col) in enumerate(tiles):
         ids = list(range(k*args.per_tile, (k+1)*args.per_tile))
@@ -166,16 +186,20 @@ def _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
         succ = ((d < .5) & (h < .5)).float()
         fall = torch.tensor([reason[i] in FALL for i in ids]).float()
         counts = {r: sum(reason[i] == r for i in ids) for r in TERMINATION_NAMES}
+        gait = gm.finish(gm.pool([gait_env[i] for i in ids]))
         per_tile.append(dict(family=fam, tile=name, row=row, success=float(succ.mean()), final_distance=float(d.nanmean()),
-                             fall=float(fall.mean()), terminations=counts))
+                             fall=float(fall.mean()), terminations=counts, gait=gait))
         f = rows.setdefault(fam, dict(success=[], final_distance=[], fall=[]))
         f['success'] += succ.tolist(); f['final_distance'] += d.tolist(); f['fall'] += fall.tolist()
+        for k, v in gait.items():
+            f.setdefault(k, []).append(v)                  # family gait metric = mean of its tiles
         # best episode: a success (earliest to reach the goal) if any, else the smallest final distance
         ok = [i for i, s_ in zip(ids, succ.tolist()) if s_ > 0]
         e = (min(ok, key=lambda i: (int(first_at_goal[i]) if first_at_goal[i] >= 0 else 10**9, i)) if ok
              else min(ids, key=lambda i: (float(final_d[i]) if final_d[i] == final_d[i] else float('inf'), i)))
         best.append(dict(env=e, n=len(ids), success=bool(ok), final_distance=float(final_d[e]),
-                         episode_s=float(ep_steps[e])*env.step_dt, reason=reason[e] or 'running'))
+                         episode_s=float(ep_steps[e])*env.step_dt, reason=reason[e] or 'running',
+                         **{f'gait_{k}': v for k, v in gm.finish(gait_env[e]).items()}))
     t_render = time.time()
     videos, video_info = {}, {}
     qpos_log = np.stack(qpos_log); alive_log = np.stack(alive_log)
@@ -219,6 +243,22 @@ def _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
     return dict(checkpoint=str(checkpoint), per_family=summary, per_tile=per_tile, videos=videos,
                 video_info=video_info, eval_s=time.time()-t_eval, sim_s=t_sim, render_s=time.time()-t_render,
                 paused_s=paused)
+
+
+def gait_sums(env, goal_pos, g_alive, g_root, g_vel, g_feet, g_quat, g_contact):
+    """Per-env gait sums (ame2_mjlab.gait_metrics) from the recorded eval steps."""
+    from ame2_mjlab import gait_metrics as gm
+    alive, root, vel = np.stack(g_alive), np.stack(g_root), np.stack(g_vel)
+    feet, quat = np.stack(g_feet), np.stack(g_quat)                   # (T, N, 2, 3), (T, N, 4)
+    contact = np.stack(g_contact)                                     # (T, N, 2, S)
+    T, N, _, S = contact.shape
+    contact = contact.transpose(0, 3, 1, 2).reshape(T*S, N, 2)
+    height = gm.TerrainHeight(env.scene.terrain)
+    ground = height(feet[..., :2])                                    # (T, N, 2)
+    pitch = gm.torso_pitch(quat)
+    dt = env.step_dt
+    return [gm.env_sums(alive[:, e], root[:, e], vel[:, e], goal_pos[e], feet[:, e], pitch[:, e], contact[:, e],
+                        ground[:, e], dt, dt/S) for e in range(N)]
 
 
 def throttle(rate, baseline, args):
@@ -345,11 +385,15 @@ def log_eval(wb, it, res, step=None, videos_only=False):
     for t in ([] if videos_only else res['per_tile']):
         for k in ('success', 'final_distance', 'fall'):
             log[f'eval_tile/{t["family"]}_{t["tile"]}/{k}'] = t[k]
+        for k, v in t.get('gait', {}).items():
+            log[f'eval_tile/{t["family"]}_{t["tile"]}/{k}'] = v
     for key, path in res['videos'].items():
         # caption: the media file name carries the previous step, so state the checkpoint
         b = res.get('video_info', {}).get(key)
         caption = (f'model_{it} | best of {b["n"]} | {"success" if b["success"] else "fail"} | '
-                   f'final distance {b["final_distance"]:.2f} m | episode {b["episode_s"]:.1f} s' if b
+                   f'final distance {b["final_distance"]:.2f} m | episode {b["episode_s"]:.1f} s'
+                   + (f' | speed {b["gait_speed"]:.2f} m/s | step {b["gait_step_length"]:.2f} m' if 'gait_speed' in b else '')
+                   if b
                    else f'model_{it} {key}')
         log[f'video/{key}'] = wandb.Video(path, format='mp4', caption=caption)
     wb.log(log, step=it if step is None else step, commit=True)
