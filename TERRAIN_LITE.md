@@ -45,7 +45,8 @@ Heightfield cells are model data, stored once and shared by all worlds.
 | **board** | 200 | **22,385** | | **3,096 (−86 %)** | 11.1 M (≈45 MB, shared) |
 
 Robot–terrain NXN pairs per world: ≈739k exact, ≈102k lite. Per-world geom state at 1024
-envs: ≈1.7 GB exact, ≈0.24 GB lite. Stones are the only expensive family, so they are the
+envs, estimated: ≈1.7 GB exact, ≈0.24 GB lite. Measured peak difference: 0.94 GB (see GPU
+probes); rollout time is 3.9 s instead of 6.4 s per iteration. Stones are the only expensive family, so they are the
 only family lite changes.
 
 ## Approximations (stones only)
@@ -77,8 +78,8 @@ only family lite changes.
    column between ordinary stones is deeper than 0.30 m. A source floor box, where present,
    lies inside the hfield's solid base and is kept unchanged.
 3. **Hfield resolution and contact cap: unchanged** (approximation c not used). Stones pitch
-   stays 0.025 m and the geom–hfield contact cap stays 384. The 1024-env probe measures
-   overflows; see "Probe results".
+   stays 0.025 m and the geom–hfield contact cap stays 384. The 1024-env probe had no
+   overflow (see "GPU probes"), so neither was changed.
 
 Non-stones families keep exact boxes, including their pits and floors (gap, beam, pallets):
 they are cheap (≤ 2.4 % of geoms each).
@@ -144,6 +145,39 @@ scatter. Cost: 37.5 M instead of 9.4 M stones hfield cells (+113 MB of model dat
 once) and probably a higher geom–hfield contact cap (the cap at 512 cost +6 % iteration time,
 docs/parity.md). Shifting the grid so that edges fall on vertices is not possible: stone
 edges have random per-row offsets and per-stone noise, so they share no common lattice.
+
+## GPU probes (RTX 2080 Ti, 10×20 board, 2026-12-10)
+
+Trainer from this branch with `--diagnostics` (overflow and tunnelling counted with the
+exact-geometry detector, no stop rule), `--stop-after`, W&B group `lite-probe`, starting
+from an untrained policy. Peak VRAM is sampled every 0.5 s with nvidia-smi; the device peak
+includes about 0.49 GB used by display processes. Timing is the mean over iterations 6–N.
+Checkpoints were deleted.
+
+| Probe | Envs (micro-batches) | Iterations | Peak process / device VRAM | s/iter (rollout + update) | Iterations/h | Overflow | Tunnelling |
+|---|---|---:|---|---|---:|---:|---|
+| lite | 512 (4) | 50 | 4.99 / 5.48 GB | 8.95 (2.44 + 6.51) | 402 | 0 | 0 |
+| **lite** | **1024 (8)** | **50** | **6.40 / 6.89 GB** | **16.3 (3.9 + 12.4)** | **221** | **0** | **1 event, 5.4 cm** |
+| exact (`--stones box`) | 1024 (8) | 10 | 7.34 / 7.83 GB | 18.9 (6.4 + 12.4) | 191 | 0 | 0 |
+| exact, current lab run (reference) | 512 (4) | — | 5.41 GB (docs/parity.md) | 10.17 (3.61 + 6.56) | 354 | 0 | — |
+
+- The lite tunnelling event: a right ankle 5.4 cm inside a terrain geom at 0.24 m/s (stones,
+  level 1, iteration 3). The exact run logs similar shallow events (for example 6.5 cm on
+  obstacles).
+- **Pass criteria for lite at 1024 envs: all met.** Peak process VRAM 6.40 GB ≤ 10.0 GB; no
+  contact-cap overflow; no tunnelling deeper than 0.2 m (deepest 0.054 m).
+- **Projection:** 10,000 iterations at 1024 envs (the same samples as 512 × 20,000) take
+  ≈ 45 h at 16.3 s/iteration. The current exact run at 512 envs takes ≈ 56.5 h for its
+  20,000 iterations. This is a 50-iteration measurement of an untrained policy: episode
+  lengths, and with them rollout time, change as the policy learns.
+- **Exact at 1024 envs fit in this probe.** On the 10×20 board it ran 10 iterations at a
+  7.34 GB peak. The earlier out-of-memory failures were on the 10×60 board (and that screen
+  first ran 67 clean iterations), so 10 iterations do not rule out a later CUDA-graph
+  out-of-memory. Lite's measured gain at 1024 envs is therefore −0.94 GB and −14 % time per
+  iteration (−7 h per 10,000 iterations), not the difference between fitting and not fitting.
+- The PPO update (12.4 s) dominates at 1024 envs and is the same in both profiles. Eight
+  micro-batches were used: the same chunk size as the current run's 512 envs × 4. That is a
+  memory-only setting (exact gradient accumulation).
 
 ## Known differences from exact
 

@@ -19,13 +19,15 @@ The profiles otherwise match. Both retain the 10×60 source terrain board.
 
 - `exact` (default): the native board, byte-identical to branch `muon` (hash-tested). The lab
   run uses it with `--stones box`: one exact box per stone, about 22.4k terrain geoms on the
-  10×20 lab board, which does not fit 1024 envs on the RTX 2080 Ti.
+  10×20 lab board. At 1024 envs a 10-iteration probe peaked at 7.3 GB and ran 18.9 s per
+  iteration; long-run fit at 1024 envs is not established (the 10×60 board ran out of memory).
 - `lite`: AME-2 goal-reaching recipe (encoder, critic, rewards, curricula, PPO) unchanged;
   terrain is an mjlab-native approximation, not an exact replica, so training fits a single
   consumer GPU (RTX 2080 Ti, 1024 envs). Only stones change: one 0.025 m heightfield per tile
   instead of one box per stone, with gaps and sunk stones ending in a pit 0.30 m below the
-  walking surface (3.1k geoms instead of 22.4k). Every approximation, its reason and the
-  measurements are in [TERRAIN_LITE.md](TERRAIN_LITE.md). Lite run names must contain `lite`;
+  walking surface (3.1k geoms instead of 22.4k). At 1024 envs: peak 6.4 GB, 16.3 s per
+  iteration (≈ 45 h for 10,000 iterations), no contact-cap overflow. Every approximation,
+  its reason and the measurements are in [TERRAIN_LITE.md](TERRAIN_LITE.md). Lite run names must contain `lite`;
   the profile is recorded in `run_metadata.json` and the W&B config.
 Lab's environment count requires measurement on the RTX 2080 Ti (11 GB).
 No training or GPU memory sweep has been run here.
