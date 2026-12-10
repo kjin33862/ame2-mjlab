@@ -35,6 +35,7 @@ class TeacherRunner:
     wandb_name = None       # W&B run name / group / id overrides (default: the log dir name, new id)
     wandb_group = None
     wandb_id = None
+    run_info = None         # logging only: run settings (terrain profile, ...) for run_metadata.json and W&B config
 
     def __init__(self, env, train_cfg, log_dir=None, device='cpu', wandb_project=None, micro_batches=1,
                  diagnostics=False, stop_on_diagnostics=False, stop_after=None):
@@ -85,8 +86,9 @@ class TeacherRunner:
             from torch.utils.tensorboard import SummaryWriter
             self.log_dir.mkdir(parents=True, exist_ok=True)
             self.writer = SummaryWriter(str(self.log_dir))
+            run_info = dict(run=self.run_info) if self.run_info else {}
             (self.log_dir/'run_metadata.json').write_text(json.dumps(dict(config=self.cfg, resource_scaling=self.resource_scaling,
-                                                                         **self.metadata), indent=2))
+                                                                         **run_info, **self.metadata), indent=2))
             if self.wandb_project and self.wandb_run is None:
                 # Scalars only (no media). Credentials come from the user's W&B login; never printed here.
                 import wandb
@@ -95,7 +97,7 @@ class TeacherRunner:
                                             dir=str(self.log_dir), group=self.wandb_group or self.log_dir.name,
                                             id=self.wandb_id,
                                             config=dict(config=self.cfg, resource_scaling=self.resource_scaling,
-                                                        **self.metadata), resume='allow')
+                                                        **run_info, **self.metadata), resume='allow')
         self.alg.actor.train(); self.alg.critic.train()
         obs = self.env.get_observations().to(self.device)
         start = self.current_learning_iteration

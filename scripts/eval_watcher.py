@@ -74,12 +74,12 @@ class TrainingRate:
 
 def build_env(args):
     import torch
-    from ame2_mjlab.cli import set_stones
+    from ame2_mjlab.cli import set_terrain
     from ame2_mjlab.tasks.g1.env_cfg import make_env_cfg
     from ame2_mjlab.tasks.g1.environment import Ame2Env
     from copy import deepcopy
     cfg = make_env_cfg('lab', play=True)
-    set_stones(cfg, args.stones)
+    set_terrain(cfg, args.terrain_profile, args.stones)
     from ame2_mjlab.terrains.config import AME2_TERRAINS_CFG_G1
     board = deepcopy(AME2_TERRAINS_CFG_G1)
     subs = {k: board.sub_terrains[k] for k in FAMILIES}
@@ -295,7 +295,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--run-dir', required=True)
     ap.add_argument('--train-log', required=True)
-    ap.add_argument('--stones', default='box', choices=('hfield', 'box', 'mesh'))
+    ap.add_argument('--stones', default=None, choices=('hfield', 'box', 'mesh'),
+                    help='default box with --terrain-profile exact; not allowed with lite')
+    ap.add_argument('--terrain-profile', default='exact', choices=('exact', 'lite'),
+                    help="terrain construction of the eval board (use the training run's profile)")
     ap.add_argument('--per-tile', type=int, default=8)
     ap.add_argument('--video-frames', type=int, default=401)       # the whole 16 s episode at 25 fps
     ap.add_argument('--max-steps', type=int, default=None, help='cap the episode steps (quick test)')
@@ -309,6 +312,8 @@ def main():
                     help='on start, re-run the latest already-evaluated checkpoint once (videos only to W&B)')
     ap.add_argument('--once', default=None, help='evaluate this checkpoint once and exit (test)')
     args = ap.parse_args()
+    from ame2_mjlab.cli import resolve_stones
+    args.stones = resolve_stones(args.terrain_profile, args.stones, 'box')
     import torch
     torch.set_num_threads(4)
     from ame2_mjlab.cli import configure_cache
@@ -325,7 +330,8 @@ def main():
         wb = wandb.init(project=args.wandb_project, name=args.wandb_name or f'{run_dir.name}_eval',
                         group=args.wandb_group or run_dir.name,
                         job_type='eval', dir=str(out_dir), resume='allow', id=args.wandb_id,
-                        config=dict(families=FAMILIES, rows=ROWS, per_tile=args.per_tile, stones=args.stones))
+                        config=dict(families=FAMILIES, rows=ROWS, per_tile=args.per_tile, stones=args.stones,
+                                    terrain_profile=args.terrain_profile))
         # Re-log evals whose rows never reached W&B (an uncommitted row is lost when the process stops).
         results = out_dir/'results.jsonl'
         for line in (results.read_text().splitlines() if results.exists() else []):

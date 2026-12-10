@@ -261,6 +261,100 @@ def _stones_hfield(mesh, pitch):
     return [g]
 
 
+LITE_PIT_DEPTH = .30   # terrain profile 'lite': gaps and sunk stones end this far below the walking surface
+SUNK_SPLIT = -.75      # source stone tops: normal |z| <= .06, sunk -1.5 +- .06, raised +1.5 +- .06
+
+
+LITE_EDGE_DILATION = .5   # stone tops cover vertices within this fraction of a pitch (edge-centred sampling)
+
+
+def _edge_centred(Z, faces, x0, y0, pitch, grow):
+    """Edge-centred stone tops on the vertex grid, without closing any source gap.
+
+    Each non-sunk stone top face (xa, xb, ya, yb, z), grown by ``grow`` per side, sets the
+    vertices it covers to its top height (the highest stone wins). Where this makes vertices of
+    two different stones neighbours along an hfield triangle edge (x, y or the (i,j)-(i+1,j+1)
+    diagonal) and at least one of them lies outside its own top face, the grown vertex farther
+    from its face reverts to the source sample, so every gap keeps at least one gap vertex.
+    """
+    nx, ny = Z.shape
+    label = np.full((nx, ny), -1)
+    best = np.full((nx, ny), -np.inf)
+    dist = np.zeros((nx, ny))                     # how far outside its own top face a vertex is
+    xs, ys = x0+np.arange(nx)*pitch, y0+np.arange(ny)*pitch
+    for k, (xa, xb, ya, yb, z) in enumerate(faces):
+        if z <= SUNK_SPLIT:
+            continue
+        i0, i1 = max(int(np.ceil((xa-grow-x0)/pitch-1e-9)), 0), min(int(np.floor((xb+grow-x0)/pitch+1e-9)), nx-1)
+        j0, j1 = max(int(np.ceil((ya-grow-y0)/pitch-1e-9)), 0), min(int(np.floor((yb+grow-y0)/pitch+1e-9)), ny-1)
+        if i0 > i1 or j0 > j1:
+            continue
+        cell = np.s_[i0:i1+1, j0:j1+1]
+        out = np.maximum.outer(np.maximum(np.maximum(xa-xs[i0:i1+1], xs[i0:i1+1]-xb), 0),
+                               np.maximum(np.maximum(ya-ys[j0:j1+1], ys[j0:j1+1]-yb), 0))
+        take = z > best[cell]
+        best[cell] = np.where(take, z, best[cell])
+        label[cell] = np.where(take, k, label[cell])
+        dist[cell] = np.where(take, out, dist[cell])
+    grown = (label >= 0) & (dist > 0)
+    revert = np.zeros_like(grown)
+    for di, dj in ((1, 0), (0, 1), (1, 1)):
+        a = np.s_[:nx-di, :ny-dj]; b = np.s_[di:, dj:]
+        la, lb = label[a], label[b]
+        clash = (la >= 0) & (lb >= 0) & (la != lb) & (grown[a] | grown[b])
+        pick_a = clash & grown[a] & (~grown[b] | (dist[a] >= dist[b]))
+        revert[a] |= pick_a
+        revert[b] |= clash & ~pick_a
+    use = (label >= 0) & ~revert
+    out = Z.copy()
+    out[use] = np.where(np.isfinite(Z[use]), np.maximum(Z[use], best[use]), best[use])
+    return out
+
+
+def _stones_hfield_lite(mesh, pitch, pit_depth=LITE_PIT_DEPTH, edge_dilation=LITE_EDGE_DILATION):
+    """Terrain profile 'lite': one stones hfield per tile with a shallow pit (TERRAIN_LITE.md).
+
+    Vertices on the same grid as _stones_hfield. Edge-centred sampling: a vertex takes the top
+    height of the highest stone whose top face, grown by ``edge_dilation`` x pitch per side,
+    contains it, so stone edges fall within +-pitch/2 of the source edge with no bias (with
+    0 a vertex is stone only inside the top face and every edge recedes by 0..1 pitch). Other
+    vertices keep the source surface sampled by vertical rays. Everything below ``pit_depth``
+    under the walking surface (the lowest top of the non-sunk stones) -- gaps, sunk stones,
+    rays that hit a sheared stone side deep in a gap -- is clamped to that pit bottom, so no
+    stone column is deeper than ``pit_depth`` below its neighbours' tops. Raised stones are kept.
+    """
+    from .flat_patches import MeshRaycaster
+    faces = []
+    for c in mesh.split(only_watertight=False):
+        V = np.asarray(c.vertices)
+        t = V[V[:, 2] > V[:, 2].max()-1e-9]
+        faces.append((t[:, 0].min(), t[:, 0].max(), t[:, 1].min(), t[:, 1].max(), V[:, 2].max()))
+    faces = np.array(faces)
+    tops = faces[:, 4]
+    walking = tops[tops > SUNK_SPLIT].min()
+    lo, hi = mesh.bounds[0], mesh.bounds[1]
+    nx, ny = int(np.ceil((hi[0]-lo[0])/pitch))+1, int(np.ceil((hi[1]-lo[1])/pitch))+1
+    rx, ry = (nx-1)*pitch/2, (ny-1)*pitch/2
+    cx, cy = (lo[0]+hi[0])/2, (lo[1]+hi[1])/2
+    x0, y0 = cx-rx, cy-ry
+    X, Y = np.meshgrid(x0+np.arange(nx)*pitch, y0+np.arange(ny)*pitch, indexing='ij')
+    Z = MeshRaycaster(mesh).heights(np.stack([X.ravel(), Y.ravel()], 1)).astype(float).reshape(nx, ny)
+    if edge_dilation:
+        Z = _edge_centred(Z, faces, x0, y0, pitch, edge_dilation*pitch)
+    finite = np.isfinite(Z)
+    bottom = walking-pit_depth
+    Z = np.where(finite & (Z > bottom), Z, bottom)
+    top = Z.max()
+    elev = max(top-bottom, 1e-4)
+    g = NativeGeom('hfield', np.array([cx, cy, bottom]), np.eye(3), np.array([rx, ry, elev, STONES_BASE]),
+                   'stones_hfield', False, ((Z-bottom)/elev).T[::-1])
+    g.pitch, g.gap_fraction, g.walking_surface = pitch, float(1-finite.mean()), float(walking)
+    return [g]
+
+
+PROFILES = ('exact', 'lite')
+
+
 def _is_stone_field(mesh):
     comps = mesh.split(only_watertight=False)
     return len(comps) > 8 and all(len(c.vertices) == 8 and _box_from_vertices(np.asarray(c.vertices, float)) is None
@@ -280,21 +374,27 @@ def _stone_mesh(V):
     return NativeGeom('mesh', c, np.eye(3), np.zeros(3), 'stone_mesh', True, V-c)
 
 
-def native_tile(meshes, grid=None, pitch=.1, stones='mesh', stones_pitch=.025):
+def native_tile(meshes, grid=None, pitch=.1, stones='mesh', stones_pitch=.025, profile='exact'):
     """Convert one tile's source meshes to native geoms; raises on anything unrecognized.
 
     ``grid`` is source_height_grid(...) for heightfield families. ``pitch`` < 0.1
     resamples heightfields from the source surface. ``stones`` is 'mesh' (exact),
     'box' (upright box spanning the top face) or 'hfield' (one hfield per stone field,
     resampled at ``stones_pitch``; gaps without a floor get a pit bottom).
+    ``profile`` 'lite' builds every stone field with _stones_hfield_lite (``stones`` must be
+    'hfield'); all other source pieces are converted exactly as in 'exact' (TERRAIN_LITE.md).
     """
     if stones not in ('mesh', 'box', 'hfield'):
         raise ValueError(stones)
+    if profile not in PROFILES:
+        raise ValueError(profile)
+    if profile == 'lite' and stones != 'hfield':
+        raise ValueError("terrain profile 'lite' builds stones as hfields (stones='hfield')")
     out = []
     for mesh in meshes:
         V = np.asarray(mesh.vertices, dtype=float)
         if stones == 'hfield' and mesh.is_watertight and _is_stone_field(mesh):
-            out += _stones_hfield(mesh, stones_pitch)
+            out += _stones_hfield_lite(mesh, stones_pitch) if profile == 'lite' else _stones_hfield(mesh, stones_pitch)
             continue
         if not mesh.is_watertight:
             g = _degenerate_slab(V) if len(V) <= 8 else None
@@ -319,14 +419,15 @@ def native_tile(meshes, grid=None, pitch=.1, stones='mesh', stones_pitch=.025):
     return out
 
 
-def native_from_plan(cfg, family, difficulty, seed, row, column, pitch=.1, stones='mesh', stones_pitch=.025):
+def native_from_plan(cfg, family, difficulty, seed, row, column, pitch=.1, stones='mesh', stones_pitch=.025,
+                     profile='exact'):
     """Generate the source tile (unchanged) and its native rebuild."""
     from .allocation import generate_tile
     from .geometry import HfTerrainBaseCfg
     tile = generate_tile(cfg, family, difficulty, seed, row, column)
     sub = cfg.sub_terrains[family]
     grid = source_height_grid(sub, difficulty, seed) if isinstance(sub, HfTerrainBaseCfg) else None
-    return tile, native_tile(tile.meshes, grid, pitch, stones, stones_pitch)
+    return tile, native_tile(tile.meshes, grid, pitch, stones, stones_pitch, profile)
 
 
 RGBA = dict(box=(.55, .62, .55, 1), sheared=(.85, .65, .35, 1), slab=(.85, .4, .35, 1), capped=(.85, .65, .35, 1),

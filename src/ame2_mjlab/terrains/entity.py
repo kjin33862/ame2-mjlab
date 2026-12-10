@@ -28,6 +28,7 @@ class SourceTerrainCfg(TerrainEntityCfg):
     hfield_pitch: float = .05        # native heightfield pitch for rough/boxes/obstacles (0.1 = source grid)
     stones: str = 'hfield'           # native stones: 'hfield' (default; see parity.md), exact 'mesh' or upright 'box'
     stones_pitch: float = .025       # pitch when stones = 'hfield'
+    profile: str = 'exact'           # 'exact' or 'lite' (stones as shallow-pit hfields; TERRAIN_LITE.md)
 
 
 class SourceTerrain(TerrainEntity):
@@ -50,7 +51,8 @@ class SourceTerrain(TerrainEntity):
                              (cfg.num_rows*12, cfg.num_cols*12), 1., (0., 0., -.5))
         # Tiles are built in parallel workers and applied in serial tile order.
         if self.cfg.collision == 'native':
-            tiles = board_native(cfg, self.cfg.hfield_pitch, self.cfg.stones, self.cfg.stones_pitch)
+            tiles = board_native(cfg, self.cfg.hfield_pitch, self.cfg.stones, self.cfg.stones_pitch,
+                                 profile=self.cfg.profile)
         elif self.cfg.collision == 'legacy':
             tiles = board_plans(cfg)
         else:

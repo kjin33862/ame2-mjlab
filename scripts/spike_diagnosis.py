@@ -32,6 +32,9 @@ def main():
     ap.add_argument('--cols', type=int, default=20)
     ap.add_argument('--stones-base', type=float, default=None, help='override native.STONES_BASE')
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--terrain-profile', default='exact', choices=('exact', 'lite'))
+    ap.add_argument('--stones', default=None, choices=('hfield', 'box', 'mesh'),
+                    help='default hfield (the env default) with --terrain-profile exact')
     ap.add_argument('--out', required=True)
     ap.add_argument('--record', default=None, help='dir: save qpos and entry info of tunnelled and some normal-fall episodes')
     ap.add_argument('--history', type=int, default=600, help='steps of qpos / body history kept per env')
@@ -57,6 +60,8 @@ def main():
     cfg.seed = args.seed
     cfg.scene.terrain.source_cfg.num_rows = args.rows
     cfg.scene.terrain.source_cfg.num_cols = args.cols
+    from ame2_mjlab.cli import resolve_stones, set_terrain
+    set_terrain(cfg, args.terrain_profile, resolve_stones(args.terrain_profile, args.stones, 'hfield'))
     t0 = time.time()
     env = Ame2Env(cfg, device='cpu')
     build_s = time.time()-t0
@@ -81,6 +86,7 @@ def main():
         if rec:
             rec.flush()
         out = dict(envs=n, steps=steps_done, rows=args.rows, cols=args.cols, stones_base=native.STONES_BASE,
+                   terrain_profile=args.terrain_profile, stones=cfg.scene.terrain.stones,
                    build_s=build_s, run_s=time.time()-t1, overflow_lines=overflow,
                    by_family=summarise(episodes), spike_episodes=[x for x in episodes if x['spike']],
                    tunnelled_episodes=[x for x in episodes if x['tunnelled']], n_episodes=len(episodes))

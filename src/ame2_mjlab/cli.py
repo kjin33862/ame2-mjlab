@@ -68,6 +68,34 @@ def set_stones(env_cfg, stones):
     env_cfg.ame2_static_pairs = stones != 'hfield'
 
 
+TERRAIN_PROFILES = ('exact', 'lite')
+
+
+def resolve_stones(profile, stones, exact_default):
+    """Stones representation for a terrain profile. 'exact' keeps the caller's --stones (or its
+    previous default); 'lite' always builds stones as shallow-pit hfields (TERRAIN_LITE.md)."""
+    if profile == 'exact':
+        return exact_default if stones is None else stones
+    if profile == 'lite':
+        if stones not in (None, 'hfield'):
+            raise SystemExit("--terrain-profile lite builds stones as hfields; drop --stones")
+        return 'hfield'
+    raise SystemExit(f'unknown terrain profile {profile!r}')
+
+
+def set_terrain(env_cfg, profile, stones):
+    """Terrain construction only: the profile and the stones representation (resolved)."""
+    set_stones(env_cfg, stones)
+    env_cfg.scene.terrain.profile = profile
+
+
+def tagged_name(name, profile, what):
+    """Run names must state a non-default profile; untagged names are exact (all earlier runs)."""
+    if profile != 'exact' and profile not in name:
+        raise SystemExit(f'{what} {name!r} must contain the terrain profile {profile!r}')
+    return name
+
+
 def train():
     p = parser()
     p.add_argument('--smoke', action='store_true')
@@ -102,9 +130,14 @@ def train():
     p.add_argument('--wandb-name', default=None, help='W&B run name (default: the log dir name)')
     p.add_argument('--wandb-group', default=None, help='W&B group (default: the log dir name)')
     p.add_argument('--wandb-id', default=None, help='W&B run id to resume (default: a new run)')
-    p.add_argument('--stones', choices=('hfield', 'box', 'mesh'), default='hfield',
-                   help='stones terrain representation (simulator adaptation; see docs/parity.md)')
+    p.add_argument('--stones', choices=('hfield', 'box', 'mesh'), default=None,
+                   help='stones terrain representation (simulator adaptation; see docs/parity.md); '
+                        'default hfield with --terrain-profile exact, not allowed with lite')
+    p.add_argument('--terrain-profile', choices=TERRAIN_PROFILES, default='exact',
+                   help='exact: the native board (default, unchanged); lite: stones as shallow-pit hfields, '
+                        'all else identical (TERRAIN_LITE.md). Terrain construction only.')
     args = p.parse_args()
+    args.stones = resolve_stones(args.terrain_profile, args.stones, 'hfield')
     from .tasks.g1.rl_cfg import run_config, LAB_ENV_COUNT_STATUS
     run = run_config(args.profile)
     if args.num_envs is not None or args.max_iterations is not None or args.save_interval is not None:
@@ -115,7 +148,8 @@ def train():
     if args.print_config:
         print(json.dumps(dict(profile=args.profile, run=run.to_dict(),
                               lab_env_count_status=LAB_ENV_COUNT_STATUS,
-                              terrain_board=dict(rows=10, columns=args.board_cols or 60, tile_size=[12, 12])), indent=2))
+                              terrain_board=dict(rows=10, columns=args.board_cols or 60, tile_size=[12, 12],
+                                                 profile=args.terrain_profile, stones=args.stones)), indent=2))
         return
     configure_cache()
     if args.smoke:
@@ -127,20 +161,25 @@ def train():
     from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
     env_cfg = make_env_cfg(args.profile)
     env_cfg.scene.num_envs = run.num_envs
-    set_stones(env_cfg, args.stones)
+    set_terrain(env_cfg, args.terrain_profile, args.stones)
     if args.board_cols is not None:
         env_cfg.scene.terrain.source_cfg.num_cols = args.board_cols
     if args.max_init_terrain_level is not None:
         env_cfg.scene.terrain.max_init_terrain_level = args.max_init_terrain_level
     if args.continue_run and not args.resume:
         raise SystemExit('--continue-run needs --resume')
+    log_dir = args.log_dir or Path('logs/ame2')/f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{args.terrain_profile}"
+    tagged_name(log_dir.name, args.terrain_profile, '--log-dir')
+    if args.wandb_name:
+        tagged_name(args.wandb_name, args.terrain_profile, '--wandb-name')
     env = RslRlVecEnvWrapper(Ame2Env(env_cfg, device=args.device), clip_actions=100.)
     try:
-        log_dir = args.log_dir or Path('logs/ame2')/datetime.now().strftime('%Y%m%d_%H%M%S')
         runner = TeacherRunner(env, run.to_dict(), str(log_dir), args.device, wandb_project=args.wandb_project,
                                micro_batches=args.micro_batches, diagnostics=args.diagnostics,
                                stop_on_diagnostics=args.stop_on_diagnostics, stop_after=args.stop_after)
         runner.wandb_name, runner.wandb_group, runner.wandb_id = args.wandb_name, args.wandb_group, args.wandb_id
+        runner.run_info = dict(terrain_profile=args.terrain_profile, stones=args.stones,
+                               board_cols=args.board_cols or 60, num_envs=run.num_envs)
         if args.resume: runner.load(args.resume, continue_run=args.continue_run)
         # --continue-run: --max-iterations is the run's total (it also sets the resource scaling), so train
         # only the remaining iterations; otherwise (source resume semantics) train max_iterations more.
