@@ -369,7 +369,16 @@ def main():
         ckpt = pending[0]
         time.sleep(5)                                    # let the save finish
         baseline = rate.rate(time.time()-900)
-        res = evaluate(env, tiles, ckpt, args, rate, baseline, out_dir)
+        try:
+            res = evaluate(env, tiles, ckpt, args, rate, baseline, out_dir)
+        except FileNotFoundError:
+            # pruned by the trainer's checkpoint retention before it was evaluated: skip it
+            print('SKIP (deleted before evaluation)', ckpt.name, flush=True)
+            if args.once:
+                return
+            evaluated.append(ckpt.name)
+            done_file.write_text(json.dumps(evaluated))
+            continue
         it = int(ckpt.stem.split('_')[1])
         print('EVAL', it, json.dumps({k: v for k, v in res.items() if k != 'per_tile'}), flush=True)
         with open(out_dir/'results.jsonl', 'a') as f:

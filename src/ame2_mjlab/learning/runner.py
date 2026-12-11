@@ -26,6 +26,59 @@ def checkpoint_metadata(layout, reward_names=REWARD_NAMES, optimizer='Muon'):
                 source_hashes=SOURCE_HASHES, optimizer=optimizer, precision='fp32')
 
 
+def rng_state():
+    import random
+    import numpy as np
+    out = dict(torch=torch.get_rng_state(), numpy=np.random.get_state(), python=random.getstate())
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        out['cuda'] = torch.cuda.get_rng_state_all()
+    return out
+
+
+def set_rng_state(state):
+    import random
+    import numpy as np
+    torch.set_rng_state(state['torch'].cpu())
+    np.random.set_state(state['numpy'])
+    random.setstate(state['python'])
+    if 'cuda' in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state['cuda']])
+
+
+KEEP_FREE_BYTES = 15*1024**3
+
+
+def prune_checkpoints(log_dir, keep_free=KEEP_FREE_BYTES, free_bytes=None):
+    """Keep every model_<n>.pt with n % 1000 == 0, the two most recent checkpoints and every emergency
+    checkpoint; delete the other regular ones. If free space is still below ``keep_free``, delete the
+    oldest non-1000 checkpoints (emergency ones included), never the two most recent. Returns deleted names."""
+    import re
+    import shutil
+    log_dir = Path(log_dir)
+    files = []
+    for f in log_dir.iterdir():
+        m = re.fullmatch(r'(model|emergency)_(\d+)\.pt', f.name)
+        if m:
+            files.append((int(m.group(2)), f.stat().st_mtime, m.group(1), f))
+    files.sort()
+    recent = {f for *_, f in files[-2:]}
+    keep = lambda it, kind, f: f in recent or kind == 'emergency' or it % 1000 == 0  # noqa: E731
+    deleted = []
+    for it, _, kind, f in files:
+        if not keep(it, kind, f):
+            f.unlink(); deleted.append(f.name)
+    get_free = free_bytes or (lambda: shutil.disk_usage(log_dir).free)      # callable (tests pass a fake)
+    candidates = [f for it, _, kind, f in files
+                  if f.name not in deleted and f not in recent and not (kind == 'model' and it % 1000 == 0)]
+    for f in candidates:                           # oldest first
+        if get_free() >= keep_free:
+            break
+        f.unlink(); deleted.append(f.name)
+    for name in deleted:
+        print(f'PRUNE deleted {log_dir/name}', flush=True)
+    return deleted
+
+
 class TeacherRunner:
     wandb_project = None    # optional W&B project (scalars only)
     wandb_run = None
@@ -100,7 +153,10 @@ class TeacherRunner:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             self.writer = SummaryWriter(str(self.log_dir))
             run_info = dict(run=self.run_info) if self.run_info else {}
-            (self.log_dir/'run_metadata.json').write_text(json.dumps(dict(config=self.cfg, resource_scaling=self.resource_scaling,
+            # a continued run keeps the original metadata file and writes its own next to it
+            meta_name = ('run_metadata.json' if not (self.log_dir/'run_metadata.json').exists()
+                         else f'run_metadata_resume{self.current_learning_iteration}.json')
+            (self.log_dir/meta_name).write_text(json.dumps(dict(config=self.cfg, resource_scaling=self.resource_scaling,
                                                                          **run_info, **self.metadata), indent=2))
             if self.wandb_project and self.wandb_run is None:
                 # Scalars only (no media). Credentials come from the user's W&B login; never printed here.
@@ -124,8 +180,10 @@ class TeacherRunner:
         num_envs = self.storage.num_envs
         ep_len = torch.zeros(num_envs, device=self.device)
         ep_ret = torch.zeros(num_envs, device=self.device)
+        self._phase = 'rollout'
         try:
             for iteration in range(self.current_learning_iteration, end):
+                self._phase = 'rollout'
                 episode_logs = {}
                 done_len, done_ret = [], []
                 t_start = self._sync_time()
@@ -155,13 +213,16 @@ class TeacherRunner:
                             ep_len[done] = 0; ep_ret[done] = 0
                     self.storage.compute_returns(self.alg.critic(obs))
                 t_rollout = self._sync_time()
+                self._phase = 'update'          # parameters may be partially updated until 'logging'
                 metrics = self.alg.update()
                 amp_scalars = self.amp.update() if self.amp is not None else {}
+                self.check_finite_parameters()
                 t_update = self._sync_time()
                 if str(self.device).startswith('cuda'):
                     # Return the update's cached blocks: the simulator (Warp) allocates outside PyTorch.
                     torch.cuda.empty_cache()
                 self.current_learning_iteration = iteration+1
+                self._phase = 'logging'
                 scalars = {key: sum(values)/len(values) for key, values in episode_logs.items()}
                 scalars.update({'Loss/'+key: value for key, value in metrics.items()})
                 scalars['PPO/entropy_coef'] = self.alg.entropy_coef
@@ -188,6 +249,7 @@ class TeacherRunner:
                         print(f'W&B log failed at iteration {iteration+1}: {type(exc).__name__}: {exc}', flush=True)
                 if self.log_dir and (iteration+1)%self.cfg['save_interval'] == 0:
                     self.save(self.log_dir/f'model_{iteration+1}.pt')
+                    prune_checkpoints(self.log_dir)
                 if self.log_dir:
                     with open(self.log_dir/'minibatch_kl_lr.jsonl', 'a') as f:
                         f.write(json.dumps(dict(iteration=iteration+1, kl=[k for k, _ in self.alg.minibatch_log],
@@ -200,19 +262,28 @@ class TeacherRunner:
                       + f" rollout_s {scalars['Perf/rollout_s']:.2f} update_s {scalars['Perf/update_s']:.2f}", flush=True)
                 if self.diagnostics is not None:
                     self.log_tunnel_events(iteration+1)
+                if self.amp is not None and self.log_dir:
+                    self.log_amp_csv(iteration+1, amp_scalars)
                 if self.diagnostics is not None and self.stop_on_diagnostics:
                     # Monitoring only. Contact-cap overflow: any line stops. Tunnelling: see TunnelStopRule.
                     if scalars['Diag/all/overflow_lines']:
                         raise RuntimeError(f'Stop rule: contact-cap overflow at iteration {iteration+1}: '
                                            f'{scalars["Diag/all/overflow_lines"]} lines')
-                    reason = self.tunnel_rule.update(iteration+1, len(self.diagnostics.last_events),
-                                                     self.diagnostics.last_max_tunnel_depth)
+                    reason = self.tunnel_rule.update(iteration+1, self.diagnostics.last_deep_stop)
                     if reason:
                         raise RuntimeError(f'Stop rule: {reason}; totals {self.diagnostics.totals}')
                 if self.stop_after is not None and iteration+1-start >= self.stop_after:
                     break
             if self.log_dir:
                 self.save(self.log_dir/f'model_{self.current_learning_iteration}.pt')
+                prune_checkpoints(self.log_dir)
+        except FloatingPointError:
+            # NaN/inf: never save the (possibly) corrupted state; resume from the last regular checkpoint
+            raise
+        except Exception as exc:
+            if self.log_dir:
+                self.save_emergency(exc)
+            raise
         finally:
             if self.writer: self.writer.close()
             if self.wandb_run is not None:
@@ -230,22 +301,57 @@ class TeacherRunner:
                       reward_names=self.reward_names)
         return rewards+comp.to(rewards.device), extras
 
+    TUNNEL_CSV_FIELDS = ('iteration', 'step', 'env', 'body', 'family', 'column', 'level', 'depth', 'speed', 'vz',
+                         'geom', 'first_in_episode')
+
     def log_tunnel_events(self, iteration):
-        """One log line and one tunnel_events.jsonl row per tunnelling event (logging only)."""
-        events = self.diagnostics.last_events
-        if not events:
-            return
-        rows = []
-        for ev in events:
-            row = dict(iteration=iteration, **ev)
-            rows.append(row)
+        """Every tunnelling detection -> one tunnelling.csv row; one log line per counted event (first
+        detection of an (env, body, episode)). Logging only."""
+        for ev in self.diagnostics.last_events:
             print(f"TUNNEL iteration {iteration} step {ev['step']} env {ev['env']} family {ev['family']} "
                   f"column {ev['column']} level {ev['level']} body {ev['body']} depth {ev['depth']:.4f} m "
                   f"speed {ev['speed']:.2f} m/s vz {ev['vz']:.2f} m/s geom {ev['geom']}", flush=True)
-        if self.log_dir:
-            with open(self.log_dir/'tunnel_events.jsonl', 'a') as f:
-                for row in rows:
-                    f.write(json.dumps(row)+'\n')
+        dets = self.diagnostics.last_detections
+        if self.log_dir and dets:
+            import csv
+            path = self.log_dir/'tunnelling.csv'
+            new = not path.exists()
+            with open(path, 'a', newline='') as f:
+                w = csv.DictWriter(f, self.TUNNEL_CSV_FIELDS, extrasaction='ignore')
+                if new:
+                    w.writeheader()
+                for ev in dets:
+                    w.writerow(dict(ev, iteration=iteration, depth=round(ev['depth'], 5), speed=round(ev['speed'], 4),
+                                    vz=round(ev['vz'], 4)))
+
+    def log_amp_csv(self, iteration, amp_scalars):
+        """Diagnostics only: slow_forward samples that barely move (marching in place), see CondAmp."""
+        keys = ('AMP/slow_forward_still_share', 'AMP/slow_forward_still_style', 'AMP/slow_forward_style')
+        path = self.log_dir/'amp_slow_forward.csv'
+        new = not path.exists()
+        with open(path, 'a') as f:
+            if new:
+                f.write('iteration,still_share,still_style,slow_forward_style\n')
+            f.write(','.join([str(iteration)]+[f"{amp_scalars.get(k, float('nan')):.5f}" for k in keys])+'\n')
+
+    def check_finite_parameters(self):
+        modules = [self.alg.actor, self.alg.critic]+([self.amp.discriminator] if self.amp is not None else [])
+        for m in modules:
+            for name, p in m.named_parameters():
+                if not torch.isfinite(p).all():
+                    raise FloatingPointError(f'Non-finite parameter after update: {type(m).__name__}.{name}')
+
+    def save_emergency(self, exc):
+        """Stop rule or exception (not NaN/inf): save the state before exiting. 'phase' says where it
+        happened: 'update' means the parameters may be partially updated (the supervisor skips those)."""
+        path = self.log_dir/f'emergency_{self.current_learning_iteration}.pt'
+        try:
+            self.save(path, emergency=dict(reason=f'{type(exc).__name__}: {exc}'[:1000],
+                                           phase=getattr(self, '_phase', 'unknown'), time=time.time()))
+            print(f'EMERGENCY checkpoint {path} (phase {getattr(self, "_phase", "unknown")})', flush=True)
+            prune_checkpoints(self.log_dir)
+        except Exception as save_exc:
+            print(f'EMERGENCY checkpoint failed: {type(save_exc).__name__}: {save_exc}', flush=True)
 
     def env_state(self):
         """Simulator-side training state that a continued run needs (not in the source's checkpoints)."""
@@ -286,6 +392,12 @@ class TeacherRunner:
                 raw.ame2_ladder = TerrainLadder(raw.num_envs, raw.device)
                 raw.ame2_ladder.success_ema[:] = env_state['success_ema'].to(raw.device)
             restored += list(env_state)
+        if 'rng' in state:
+            set_rng_state(state['rng'])
+            restored.append('rng')
+        if self.amp is not None and 'amp' in state:
+            restored += [k for k in ('discriminator', 'normalizer', 'optimizer', 'generator', 'replay_buffer')
+                         if k in state['amp']]
         print(f'continue_run: restored {restored}: lr {self.alg.learning_rate:.3e} entropy_coef '
               f'{self.alg.entropy_coef:.6f} common_step_counter {raw.common_step_counter}', flush=True)
 
@@ -320,9 +432,11 @@ class TeacherRunner:
                 return module.log_std.detach().exp().mean().item()
         return float('nan')
 
-    def save(self, path):
+    def save(self, path, emergency=None):
         state = dict(algorithm=self.alg.state_dict(), metadata=self.metadata,
-                     iteration=self.current_learning_iteration, env_state=self.env_state())
+                     iteration=self.current_learning_iteration, env_state=self.env_state(), rng=rng_state())
+        if emergency is not None:
+            state['emergency'] = emergency
         if self.amp is not None:
             state['amp'] = self.amp.state_dict()
         torch.save(state, path)

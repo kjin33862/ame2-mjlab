@@ -91,3 +91,54 @@ and `w ≈ 0.86`; it was not used.
   - every observation, the scalar reward and all 23 components are bitwise equal;
   - the style component is 0;
   - the global RNG after rollout + PPO update + discriminator update is equal.
+
+## Unattended runs: tunnelling rule, checkpoints, supervisor (2026-12-11)
+
+The first AMP run (`lab_exact_amp_B1024_it10k_20261210_211831`) stopped at iteration 1869 on the old
+tunnelling count rule. That rule saw one resting right ankle at exactly 0.0500 m, counted five
+times in one rollout.
+
+**Tunnelling.**
+- Every detection, one (env, body) at one step, goes to `tunnelling.csv` in the run directory. Each
+  row has the iteration, step, env, body, tile family, column and level, depth, speed and vz, the
+  geom, and whether it is the first detection of that (env, body, episode).
+- The event count counts each (env, body, episode) at most once.
+- Shallow detections (≤ 0.2 m) never stop the run.
+- The run stops only if the same body of the same env is deeper than 0.2 m on two consecutive
+  control steps of one episode (`diagnostics.TunnelStopRule`).
+- The other stops are unchanged: NaN/inf, OOM, and contact-cap overflow.
+
+**Checkpoints.** A checkpoint holds:
+- the actor, the 24-head critic, the Muon/AdamW optimizer state, and the adaptive-LR and entropy
+  scalars;
+- the AMP discriminator, its Adam state, its normaliser, its generator and its replay buffer;
+- the terrain levels, the success EMA, and the schedule step counter;
+- the iteration;
+- the torch, CUDA, numpy and Python RNG states.
+
+`--continue-run` restores all of this. Checkpoints written before this change have no RNG,
+generator or replay buffer; those start fresh, and the buffer refills in about 4 iterations.
+
+On a stop rule or any exception except NaN/inf, the trainer writes `emergency_<it>.pt`. Its
+`phase` records where the failure happened; `update` means the parameters may be partially
+updated. On NaN/inf nothing is saved. Parameters are also checked for NaN/inf after every update.
+
+**Retention** (`runner.prune_checkpoints`).
+- Kept: every `model_<n>.pt` with n a multiple of 1000, the two most recent checkpoints, and every
+  emergency checkpoint. Other regular checkpoints are deleted.
+- Below 15 GB free, the oldest non-1000 checkpoints are deleted first, never the two most recent.
+
+**Supervisor** (`scripts/supervisor.py`; header docstring).
+- It resumes with `--continue-run` from the newest valid checkpoint (actor and critic finite).
+- It uses an emergency checkpoint only if that checkpoint is newer, was not written mid-update, and
+  the failure was not NaN/inf.
+- After any early exit it waits 60 s and resumes, up to 4 restarts.
+- If the same failure happens twice from the same checkpoint, the next start uses the checkpoint
+  before it.
+- It keeps the CPU eval watcher alive, with the same restart limit.
+- It logs to `supervisor.log` in the run directory.
+
+**Diagnostics only** (W&B `AMP/slow_forward_*` and `amp_slow_forward.csv`).
+- The share of slow_forward samples whose 0.5 s mean horizontal pelvis speed is below 0.1 m/s
+  (marching in place), their mean style score, and the mean style score of all slow_forward samples.
+- The 0.5 s mean is the same measurement the routing uses.

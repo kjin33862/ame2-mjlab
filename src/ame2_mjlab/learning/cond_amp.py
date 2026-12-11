@@ -332,6 +332,7 @@ def route_masks(velocity, terrain_types, column_group, available, goal_distance=
 
 
 # ------------------------------------------------------------------ algorithm
+SLOW_STILL_SPEED = 0.1
 AMP_DATA_DIR = '~/ref/amp_groups_kit32'
 AMP_DATA_DIR_ENV = 'AME2_AMP_DATA_DIR'
 STYLE_NAME = 'amp_style'
@@ -417,8 +418,12 @@ class CondAmp:
         v = heading_velocity(d.root_link_quat_w, d.root_link_lin_vel_w, d.root_link_ang_vel_w)
         tt = self.env.scene.terrain.terrain_types.to(self.device)
         goal_d = self.env.command_manager.get_command('base_pose')[:, :2].norm(dim=1).to(self.device)
-        self._mask, _, nearest = route_masks(self.vel_avg.push(v), tt, self.column_group, self.motion.available,
-                                             goal_d)
+        mean_v = self.vel_avg.push(v)
+        self._mask, cg, nearest = route_masks(mean_v, tt, self.column_group, self.motion.available, goal_d)
+        # diagnostics only: slow_forward samples whose 0.5 s mean horizontal pelvis speed is < 0.1 m/s
+        # (marching in place; these are the far-from-goal samples rerouted from standing)
+        self._slow = cg == GROUP_INDEX['slow_forward']
+        self._slow_still = self._slow & (mean_v[:, :2].norm(dim=1) < SLOW_STILL_SPEED)
         self._stats['nearest'] += nearest.float().sum().item()
         self._stats['envs'] += nearest.numel()
 
@@ -442,6 +447,9 @@ class CondAmp:
         st['style'] += style.mean().item(); st['d_policy_rollout'] += d.mean().item(); st['n'] += 1
         st['g_style'] += (m*style.double()[:, None]).sum(0).cpu()
         st['g_n'] += m.sum(0).cpu()
+        sl, ss = self._slow.double(), self._slow_still.double()
+        st['slow_n'] += sl.sum().item(); st['slow_style'] += (sl*style.double()).sum().item()
+        st['still_n'] += ss.sum().item(); st['still_style'] += (ss*style.double()).sum().item()
         self._amp_obs = self._mask = None
         return style
 
@@ -452,7 +460,8 @@ class CondAmp:
     # -- update --------------------------------------------------------------------------
     def _reset_stats(self):
         z = lambda: torch.zeros(NUM_GROUPS, dtype=torch.float64)  # noqa: E731
-        self._stats = dict(style=0.0, d_policy_rollout=0.0, n=0, nearest=0.0, envs=0, g_style=z(), g_n=z())
+        self._stats = dict(style=0.0, d_policy_rollout=0.0, n=0, nearest=0.0, envs=0, g_style=z(), g_n=z(),
+                           slow_n=0.0, slow_style=0.0, still_n=0.0, still_style=0.0)
 
     def update(self):
         cfg = self.cfg
@@ -494,6 +503,9 @@ class CondAmp:
             out['AMP/style_component'] = self.cfg.style_weight*out['AMP/style_reward']   # per second
             out['AMP/d_policy_rollout'] = st['d_policy_rollout']/st['n']
         out['AMP/nearest_rule_share'] = st['nearest']/max(st['envs'], 1)
+        out['AMP/slow_forward_still_share'] = st['still_n']/max(st['slow_n'], 1)
+        out['AMP/slow_forward_still_style'] = st['still_style']/st['still_n'] if st['still_n'] else float('nan')
+        out['AMP/slow_forward_style'] = st['slow_style']/st['slow_n'] if st['slow_n'] else float('nan')
         for i, g in enumerate(GROUPS):
             if de_n[i] > 0:
                 out[f'AMP_group/d_expert/{g}'] = float(de_sum[i]/de_n[i])
@@ -507,10 +519,24 @@ class CondAmp:
 
     # -- checkpoint ----------------------------------------------------------------------
     def state_dict(self):
+        b = self.buffer
         return dict(discriminator=self.discriminator.state_dict(), normalizer=self.normalizer.state_dict(),
-                    optimizer=self.optimizer.state_dict(), cfg=self.cfg.to_dict())
+                    optimizer=self.optimizer.state_dict(), cfg=self.cfg.to_dict(),
+                    generator=self.generator.get_state(),
+                    replay_buffer=dict(states=b.states, next_states=b.next_states, masks=b.masks,
+                                       step=b.step, num_samples=b.num_samples))
 
     def load_state_dict(self, state):
+        """Older checkpoints have no generator / replay buffer: those start fresh (the buffer refills in
+        about 4 iterations)."""
         self.discriminator.load_state_dict(state['discriminator'])
         self.normalizer.load_state_dict(state['normalizer'])
         self.optimizer.load_state_dict(state['optimizer'])
+        if 'generator' in state:
+            self.generator.set_state(state['generator'].cpu())
+        if 'replay_buffer' in state:
+            r, b = state['replay_buffer'], self.buffer
+            if r['states'].shape != b.states.shape:
+                raise ValueError('AMP replay buffer shape mismatch')
+            b.states.copy_(r['states']); b.next_states.copy_(r['next_states']); b.masks.copy_(r['masks'])
+            b.step, b.num_samples = int(r['step']), int(r['num_samples'])

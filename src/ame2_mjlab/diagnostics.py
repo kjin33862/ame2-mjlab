@@ -30,8 +30,12 @@ Tunnelling events: an event starts at the first tunnelling step of an env and la
 tunnelling (it ends when the env stops tunnelling or its episode ends). Each event is recorded with
 its env, family, column, tile level, the deepest body, its depth, the body's speed at that step
 (impact speed and vertical velocity) and the terrain geom it is inside (from the exact test).
-``TunnelStopRule`` turns them into the run's stop rule (one event deeper than 0.2 m, or more than 3
-events within any 100 iterations).
+Since 2026-12-11 (branch amp): every detection is one (env, body) at one step, logged to
+tunnelling.csv; the event count counts each (env, body, episode) at most once. Shallow detections
+(<= DEEP_TUNNEL, 0.2 m) never stop the run. ``TunnelStopRule`` stops only if the same body of the same
+env is deeper than DEEP_TUNNEL on two consecutive control steps of one episode. (The old count rule,
+more than 3 events within 100 iterations, stopped a run on one resting ankle at exactly 0.0500 m
+counted five times.)
 
 Contact-cap overflows: the backend only printf's them, without ids. ``OverflowCounter`` counts
 those lines exactly from this process's stdout (and drops them from the log). Per family, the
@@ -50,6 +54,7 @@ import torch
 
 SPIKE_STEP_REWARD = -10.
 TUNNEL_TOL = .05
+DEEP_TUNNEL = .2     # stop only if the same body is deeper than this on two consecutive control steps
 OVERFLOW_TEXT = b'height field collision overflow'
 OVERFLOW_CONTINUATION = b' decrease the number of hfield rows/cols'
 
@@ -290,24 +295,22 @@ class EnvProbe:
         return self._board
 
     def events(self, below, tunnel):
-        """Details of each tunnelling env at this step (rare: only computed when something tunnels)."""
-        ids = torch.nonzero(tunnel).flatten().tolist()
-        if not ids:
+        """One detection per tunnelling (env, body) at this step (rare: only computed when something tunnels)."""
+        pairs = torch.nonzero(below > TUNNEL_TOL).tolist()
+        if not pairs:
             return []
-        depth, body = below.max(-1)
         pos = self.robot.data.body_link_pos_w
         vel = self.robot.data.body_link_lin_vel_w
         levels = self.terrain.terrain_levels
         out = []
-        for e in ids:
-            b = int(body[e])
+        for e, b in pairs:
             p = pos[e, b].detach().to('cpu', torch.float64).numpy()
             v = vel[e, b].detach().to('cpu', torch.float64).numpy()
             col = int(self.env_column[e])
             g = self._geoms.get((e, b), -1)
             geom = (self.mj_model.geom(g).name or f'geom{g}') if g >= 0 else None
             out.append(dict(env=e, family=self.terrain.column_names[col], column=col, level=int(levels[e]),
-                            body=self.body_names[b], depth=float(depth[e]), pos=[round(float(x), 4) for x in p],
+                            body=self.body_names[b], depth=float(below[e, b]), pos=[round(float(x), 4) for x in p],
                             speed=float(np.linalg.norm(v)), vz=float(v[2]), geom=geom,
                             map_depth=float(self._map_depth[e, b])))
         return out
@@ -353,8 +356,11 @@ class TrainingDiagnostics:
         self.ep_tunnel = torch.zeros(n, dtype=torch.bool, device=raw.device)
         self.overflow = OverflowCounter() if os.environ.get('AME2_COUNT_OVERFLOW', '1') == '1' else None
         self.totals = dict(tunnel_episodes=0, tunnel_steps=0, tunnel_events=0, overflow_lines=0)
-        self.open_events = {}            # env -> its current tunnelling event (dict, depth updated in place)
-        self.last_events = []            # events started in the last finished iteration
+        self.seen = {}                   # env -> bodies already counted in its current episode
+        self.prev_deep = set()           # (env, body) deeper than DEEP_TUNNEL at the previous control step
+        self.last_events = []            # counted events (first detection of an (env, body, episode))
+        self.last_detections = []        # every detection of the last finished iteration
+        self.last_deep_stop = None       # deep-rule reason of the last finished iteration, or None
         self.last_max_tunnel_depth = 0.  # deepest tunnelling step in the last finished iteration
         self.step_in_iteration = 0
         self._reset_iteration()
@@ -368,6 +374,8 @@ class TrainingDiagnostics:
         self.max_tunnel_depth = torch.full((F,), -float('inf'), device=self.env_family.device)
         self.spike_jpl = []
         self.events = []
+        self.detections = []
+        self.deep_stop = None
         self.max_step_depth = 0.
         self.step_in_iteration = 0
 
@@ -399,24 +407,31 @@ class TrainingDiagnostics:
             self.it['spike_tunnel'].index_add_(0, f, (self.ep_spike & self.ep_tunnel)[done].long())
             self.ep_spike[done] = False
             self.ep_tunnel[done] = False
-            for e in torch.nonzero(done).flatten().tolist():
-                self.open_events.pop(e, None)
+            ended = set(torch.nonzero(done).flatten().tolist())
+            for e in ended:
+                self.seen.pop(e, None)
+            self.prev_deep = {p for p in self.prev_deep if p[0] not in ended}
 
     def _track_events(self, probe):
         tunnel = probe['tunnel']
-        details = {ev['env']: ev for ev in probe.get('events', [])}
         if tunnel.any():
             self.max_step_depth = max(self.max_step_depth, probe['tunnel_depth'][tunnel].max().item())
-        for e in list(self.open_events):
-            if not bool(tunnel[e]):
-                del self.open_events[e]                 # stopped tunnelling: the event is over
-        for e, ev in details.items():
-            if e in self.open_events:
-                self.open_events[e]['depth'] = max(self.open_events[e]['depth'], ev['depth'])
-            else:
-                ev = dict(ev, step=self.step_in_iteration)
-                self.open_events[e] = ev
+        deep = {}
+        for ev in probe.get('events', []):
+            seen = self.seen.setdefault(ev['env'], set())
+            ev = dict(ev, step=self.step_in_iteration, first_in_episode=ev['body'] not in seen)
+            self.detections.append(ev)
+            if ev['first_in_episode']:
+                seen.add(ev['body'])
                 self.events.append(ev)
+            if ev['depth'] > DEEP_TUNNEL:
+                deep[(ev['env'], ev['body'])] = ev['depth']
+        both = sorted(set(deep) & self.prev_deep)
+        if both and self.deep_stop is None:
+            e, b = both[0]
+            self.deep_stop = (f'{b} of env {e} deeper than {DEEP_TUNNEL} m on two consecutive control steps '
+                              f'({deep[(e, b)]:.3f} m at step {self.step_in_iteration})')
+        self.prev_deep = set(deep)
 
     def finish_iteration(self):
         """Scalars for this iteration; also resets the per-iteration counters."""
@@ -443,28 +458,17 @@ class TrainingDiagnostics:
         out['Diag/all/tunnel_events'] = len(self.events)
         out['Diag/all/max_tunnel_step_depth_m'] = self.max_step_depth
         self.last_events = self.events
+        self.last_detections = self.detections
+        self.last_deep_stop = self.deep_stop
         self.last_max_tunnel_depth = self.max_step_depth
         self._reset_iteration()
         return out
 
 
 class TunnelStopRule:
-    """Stop rule on tunnelling events (monitoring only): stop if one tunnelling step is deeper than
-    ``max_depth``, or if more than ``max_events`` events started within any ``window`` consecutive
-    iterations. Events are logged either way."""
+    """Stop rule on tunnelling (monitoring only). Shallow detections (<= DEEP_TUNNEL) never stop the run;
+    it stops only if the same body of the same env is deeper than DEEP_TUNNEL on two consecutive control
+    steps of one episode (``TrainingDiagnostics.last_deep_stop``)."""
 
-    def __init__(self, max_depth=.2, max_events=3, window=100):
-        self.max_depth, self.max_events, self.window = max_depth, max_events, window
-        self.history = []                # (iteration, events started in it)
-
-    def update(self, iteration, num_events, max_step_depth):
-        if num_events:
-            self.history.append((iteration, num_events))
-        self.history = [(i, n) for i, n in self.history if i > iteration-self.window]
-        if max_step_depth > self.max_depth:
-            return f'tunnelling deeper than {self.max_depth} m ({max_step_depth:.3f} m) at iteration {iteration}'
-        recent = sum(n for _, n in self.history)
-        if recent > self.max_events:
-            return (f'{recent} tunnelling events within {self.window} iterations (iterations '
-                    f'{self.history[0][0]}-{iteration}; limit {self.max_events})')
-        return None
+    def update(self, iteration, deep_stop):
+        return f'tunnelling: {deep_stop} at iteration {iteration}' if deep_stop else None

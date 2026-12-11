@@ -83,44 +83,68 @@ class FamilyCountTest(unittest.TestCase):
 
 
 class TunnelEventTest(unittest.TestCase):
-    def probe(self, tunnel, depth, events=()):
-        return dict(tunnel=torch.tensor(tunnel), tunnel_depth=torch.tensor(depth), cap_load=torch.zeros(3),
-                    events=[dict(env=e, family='stones', column=1, level=0, body='left_ankle_roll_link',
-                                 depth=d, pos=[0., 0., 0.], speed=1., vz=-1., geom='g', map_depth=d)
-                            for e, d in events])
+    """Shallow detections never stop the run and count once per (env, body, episode); the run stops
+    only if the same body is deeper than 0.2 m on two consecutive control steps of one episode."""
 
-    def test_one_event_per_contiguous_tunnelling_run(self):
+    def probe(self, dets):
+        tunnel = torch.zeros(3, dtype=torch.bool); depth = torch.zeros(3)
+        for e, b, d in dets:
+            tunnel[e] = True; depth[e] = max(depth[e].item(), d)
+        return dict(tunnel=tunnel, tunnel_depth=depth, cap_load=torch.zeros(3),
+                    events=[dict(env=e, family='stones', column=1, level=0, body=b, depth=d, pos=[0., 0., 0.],
+                                 speed=.01, vz=0., geom='g', map_depth=d) for e, b, d in dets])
+
+    def diag(self):
         os.environ['AME2_COUNT_OVERFLOW'] = '0'
         env = NS(unwrapped=NS(scene=NS(terrain=fake_terrain()), device='cpu', num_envs=3))
-        d = TrainingDiagnostics(env, 384, list(REWARD_NAMES))
-        comp = torch.zeros(3, 23)
-        no = torch.zeros(3, dtype=torch.bool)
-        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, True, False], [0., .06, 0.], [(1, .06)])), no)
-        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, True, False], [0., .09, 0.], [(1, .09)])), no)
-        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, False, False], [0., 0., 0.])), no)
-        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, True, False], [0., .07, 0.], [(1, .07)])),
-               torch.tensor([False, True, False]))
-        # same env tunnels again in its next episode: a new event
-        d.step(dict(reward_components=comp, ame2_probe=self.probe([False, True, False], [0., .08, 0.], [(1, .08)])), no)
-        out = d.finish_iteration()
-        self.assertEqual(out['Diag/all/tunnel_events'], 3)
-        self.assertEqual([e['depth'] for e in d.last_events], [.09, .07, .08])
-        self.assertEqual([e['step'] for e in d.last_events], [0, 3, 4])
-        self.assertAlmostEqual(d.last_max_tunnel_depth, .09, places=6)
-        self.assertEqual(out['Diag/all/tunnel_steps'], 4)
+        return TrainingDiagnostics(env, 384, list(REWARD_NAMES))
 
-    def test_stop_rule(self):
-        r = TunnelStopRule()
-        self.assertIsNone(r.update(1, 1, .06))
-        self.assertIsNone(r.update(50, 2, .1))
-        self.assertIsNotNone(r.update(100, 1, .07))          # 4 events in iterations 1..100
-        r = TunnelStopRule()
-        self.assertIsNone(r.update(1, 3, .06))
-        self.assertIsNone(r.update(101, 3, .06))             # iteration 1 left the window
-        self.assertIsNone(r.update(150, 0, 0.))
-        self.assertIsNotNone(r.update(200, 1, .06))          # 3 (it. 101) + 1 within 101..200
-        self.assertIsNotNone(TunnelStopRule().update(7, 1, .21))   # one deep event
-        self.assertIsNone(TunnelStopRule().update(7, 1, .2))
+    def run_steps(self, d, steps):
+        comp = torch.zeros(3, 23)
+        for dets, done in steps:
+            d.step(dict(reward_components=comp, ame2_probe=self.probe(dets)),
+                   torch.tensor([e in done for e in range(3)]))
+        return d.finish_iteration()
+
+    def test_shallow_detections_count_once_per_env_body_episode_and_never_stop(self):
+        d = self.diag()
+        A, K = 'right_ankle_roll_link', 'left_knee_link'
+        # the 2026-12-11 case: one resting ankle at exactly 0.05 m, detected over and over
+        steps = [([(1, A, .0500)], ()), ([(1, A, .0500)], ()), ([], ()), ([(1, A, .0500), (1, K, .06)], ()),
+                 ([(1, A, .0500)], (1,)),                     # terminal step of the episode
+                 ([(1, A, .07)], ())]                          # next episode: counted again
+        out = self.run_steps(d, steps)
+        self.assertEqual(len(d.last_detections), 6)          # every detection is logged
+        self.assertEqual([(e['body'], e['step']) for e in d.last_events], [(A, 0), (K, 3), (A, 5)])
+        self.assertEqual(out['Diag/all/tunnel_events'], 3)
+        self.assertEqual([e['first_in_episode'] for e in d.last_detections], [True, False, False, True, False, True])
+        self.assertIsNone(d.last_deep_stop)
+        self.assertIsNone(TunnelStopRule().update(1869, d.last_deep_stop))
+        # many shallow detections (up to 0.2 m) in many envs: still no stop
+        d = self.diag()
+        self.run_steps(d, [([(e, A, .2), (e, K, .19)], ()) for e in range(3)]*10)
+        self.assertIsNone(d.last_deep_stop)
+
+    def test_deep_rule_needs_the_same_body_on_two_consecutive_steps(self):
+        A, K = 'right_ankle_roll_link', 'left_knee_link'
+        cases = {
+            'consecutive': ([([(0, A, .25)], ()), ([(0, A, .21)], ())], True),
+            'gap of one step': ([([(0, A, .25)], ()), ([(0, A, .1)], ()), ([(0, A, .25)], ())], False),
+            'different bodies': ([([(0, A, .25)], ()), ([(0, K, .25)], ())], False),
+            'different envs': ([([(0, A, .25)], ()), ([(1, A, .25)], ())], False),
+            'across a reset': ([([(0, A, .25)], (0,)), ([(0, A, .25)], ())], False),
+            'exactly 0.2 m': ([([(0, A, .2)], ()), ([(0, A, .2)], ())], False),
+        }
+        for name, (steps, stop) in cases.items():
+            d = self.diag()
+            self.run_steps(d, steps)
+            reason = TunnelStopRule().update(10, d.last_deep_stop)
+            self.assertEqual(reason is not None, stop, name)
+        # consecutive across an iteration boundary also counts
+        d = self.diag()
+        self.run_steps(d, [([(2, A, .3)], ())])
+        self.run_steps(d, [([(2, A, .3)], ())])
+        self.assertIn(A, d.last_deep_stop)
 
 
 SOLIDS_XML = """
