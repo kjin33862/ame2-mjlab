@@ -128,3 +128,9 @@ Revision: 898a700514f8d3c92146ec158190e6f2e4d8c11a
 Copyright 2025, The mjlab Developers. Apache-2.0 terms are retained in
 LICENSES/mjlab-Apache-2.0.txt. Nominal G1 assets, gains, scale and default pose
 are selected from the external dependency and are not vendored here.
+
+Terrain-conditioned AMP (branch amp): learning/cond_amp.py is ported from our own
+ame_mjlab branches condamp-h (src/ame/amp.py, cond_amp.py, cond_amp_rules.py) and
+condamp-h-goal (src/ame/goal_cond_amp.py, measured-velocity routing). Those files
+reimplement AMP_mjlab (https://github.com/ccrpRepo/AMP_mjlab @ 6c7a294); no file of that
+repository is copied. Motion data stays outside this repository.

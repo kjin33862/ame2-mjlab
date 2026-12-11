@@ -446,11 +446,35 @@ class _TorchAME2Model(nn.Module):
         return actions, attn_out, global_feat
 
 
-def build_models(critic_dim, device="cpu"):
+def build_models(critic_dim, device="cpu", extra_value_heads=0):
     obs = TensorDict({"teacher_prop": torch.zeros(1, 100),
                       "teacher_mapping": torch.zeros(1, 26, 15, 3),
                       "critic": torch.zeros(1, critic_dim)}, batch_size=[1])
     groups = {"actor": ["teacher_prop", "teacher_mapping"], "critic": ["critic"]}
     actor = AME2Model(obs, groups, "actor", 29, stochastic=True, noise_std_type="log", init_noise_std=1.)
     critic = MoEModel(obs, groups, "critic", 23, num_experts=16)
+    if extra_value_heads:
+        critic = widen_critic(critic, obs, groups, 23+extra_value_heads)
     return actor.to(device=device, dtype=torch.float32), critic.to(device=device, dtype=torch.float32)
+
+
+def widen_critic(critic, obs, groups, output_dim):
+    """A critic with more value heads (AMP style head): every parameter of the 23-head critic is copied
+    and only the new output rows are freshly initialised, under a forked RNG, so the global RNG stream
+    and the 23 AME-2 heads are exactly the baseline's."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        wide = MoEModel(obs, groups, "critic", output_dim, num_experts=16)
+    old = critic.state_dict()
+    new = wide.state_dict()
+    with torch.no_grad():
+        for k, v in new.items():
+            o = old[k]
+            if o.shape == v.shape:
+                v.copy_(o)
+            elif o.shape[1:] == v.shape[1:] and o.shape[0] < v.shape[0]:
+                v[:o.shape[0]].copy_(o)
+            else:
+                raise ValueError(f'cannot widen critic parameter {k}: {tuple(o.shape)} -> {tuple(v.shape)}')
+    wide.load_state_dict(new)
+    return wide

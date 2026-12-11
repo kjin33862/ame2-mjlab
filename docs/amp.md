@@ -1,0 +1,88 @@
+# AME-2 + terrain-conditioned AMP (branch `amp`)
+
+`--amp` adds one thing to the exact AME-2 port: the terrain-conditioned AMP style reward from the
+CondAMP-H run. The env, its 23 reward terms and weights, observations, terminations (stagnation
+included), curricula, PPO/Muon and the critic mirror are unchanged. The implementation is in
+`src/ame2_mjlab/learning/cond_amp.py`, and its module docstring lists what was kept and what was
+changed. There is no foothold penalty, AlphaNIST foothold or SGS.
+
+## What is added
+
+- **Reward.** One reward component, `amp_style = w * r_style * dt`, comes after the 23 AME-2
+  components. `r_style = max(0, 1 - (D - 1)^2 / 4)` is in [0, 1]. The component is added to the
+  scalar reward, and a 24th critic value head learns it.
+- **Critic.** The 24-head critic copies every parameter of the 23-head critic. Only the new output
+  rows are initialised fresh, under a forked RNG. So the actor, the 23 AME-2 heads and the global RNG
+  stream start exactly as in the baseline.
+- **Discriminator.** It is CondAMP-H's, with the AMPv2 schedule. It has a 10-group multi-hot
+  condition, its own Adam at 1e-3, 20 steps per iteration of N·T/4 transitions and a 100k replay
+  buffer. Its random draws come from its own generator.
+- **Motion group.** CondAMP-H routed by the velocity command. AME-2 has no velocity command, so the
+  group comes from the robot's measured pelvis velocity instead: heading frame, 0.5 s trailing mean,
+  CondAMP-H thresholds. Expert windows are relabelled at load time with the same rule (the
+  condamp-h-goal rule). Windows that are stored with a terrain group keep that group.
+- **Terrain group.** It comes from the env's board column:
+  - `stair_up` → stairs_up
+  - `stair_down` → stairs_down
+  - `stones` and `gap` → gap
+  - every other family adds no terrain group.
+- **Data.** The data is `~/ref/amp_groups_kit32`, read only and never committed (override it with
+  `--amp-data-dir` or `AME2_AMP_DATA_DIR`). It holds CondAMP-H's groups plus the 32 foot-locked KIT
+  step_over_gap clips that pass the strict keep rule (IK error ≤ 5 mm, no joint-limit frame) and
+  their mirrors: 186 clips in total.
+
+  Minutes per group after relabelling:
+
+  | Group | Minutes |
+  |---|---:|
+  | standing | 1.36 |
+  | sideways | 0.57 |
+  | backward | 1.19 |
+  | slow_forward | 1.86 |
+  | walk | 0.94 |
+  | jog | 0.53 |
+  | arc | 1.42 |
+  | stairs_up | 1.76 |
+  | stairs_down | 2.70 |
+  | gap | 4.85 |
+  | **Total** | **17.2** |
+
+## Style weight
+
+CondAMP-H paid `24 · r_task · r_style`, where `r_task` is the product of the two tracking kernels.
+Inside that product, the style factor and the task factor each enter with coefficient 1, so its
+style/task ratio is `mean r_style / mean r_task`. The ratios below are means over the training
+log `~/train_d30_ampv2_product_ar025_condamp_h_1024.log`.
+
+The AME-2 task rate `T` is the mean per-step value of position + heading + move2goal +
+stand-at-goal, as weighted rates (`Σ wᵢ·rateᵢ`), measured from the previous exact run
+`lab_muon_frac_c20_B512_20261208_171114` (+ `_resume4500`). Per iteration it is computed as
+`Σ Episode_Reward · 16 s / (mean episode length · dt)`. That run covered iterations 1–10,256 of
+its 20,000, so the CondAMP-H window below is the same fraction of its training: 0–51 %.
+
+| Window | CondAMP-H `r_style` | CondAMP-H `r_task` | Ratio | AME-2 `T` (per s) |
+|---|---:|---:|---:|---:|
+| 0–51 % of training | 0.212 | 0.261 | **0.815** | **5.37** |
+| Whole run | 0.226 | 0.295 | 0.766 | — |
+
+The weight is fixed by `w · r_style / T = 0.815`, with CondAMP-H's own `r_style` (0.212) standing
+in for ours. That gives `w = T / r_task = 5.37 / 0.261 = 20.6`, which is the default
+`CondAmpCfg.style_weight`. At that weight the predicted style term is 4.4 per s against 5.37 per s
+of task reward.
+
+An alternative reading counts the product's weight 24 as task weight. That gives a ratio of 0.034
+and `w ≈ 0.86`; it was not used.
+
+## Tests
+
+`tests/test_cond_amp.py` covers:
+
+- the rules (thresholds, terrain columns, trailing mean = rollout average);
+- the widened critic (same RNG, first 23 outputs equal);
+- relabelling and sampling on synthetic clips;
+- the local data folder (skipped without it);
+- the weight-0 test: a full first iteration on a 2-env stair_up smoke board, with and without
+  `--amp --amp-style-weight 0`. In that test:
+  - every observation, the scalar reward and all 23 components are bitwise equal;
+  - the style component is 0;
+  - the global RNG after rollout + PPO update + discriminator update is equal.

@@ -122,7 +122,7 @@ def _evaluate(env, tiles, checkpoint, args, rate, baseline, out_dir):
     from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
     wrapped = RslRlVecEnvWrapper(env, clip_actions=100.)
     runner = TeacherRunner(wrapped, run_config('lab').to_dict(), device='cpu')
-    runner.load(checkpoint)
+    runner.load_policy(checkpoint)        # actor only: also reads AMP runs' checkpoints (24 reward names)
     policy = runner.get_inference_policy()
     n = env.num_envs
     obs, _ = wrapped.reset()

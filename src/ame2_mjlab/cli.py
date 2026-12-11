@@ -133,6 +133,10 @@ def train():
     p.add_argument('--stones', choices=('hfield', 'box', 'mesh'), default=None,
                    help='stones terrain representation (simulator adaptation; see docs/parity.md); '
                         'default hfield with --terrain-profile exact, not allowed with lite')
+    p.add_argument('--amp', action='store_true',
+                   help='add the terrain-conditioned AMP style reward (learning/cond_amp.py, docs/amp.md)')
+    p.add_argument('--amp-style-weight', type=float, default=None, help='style weight (default CondAmpCfg)')
+    p.add_argument('--amp-data-dir', default=None, help='grouped motion data folder (default CondAmpCfg; read only)')
     p.add_argument('--terrain-profile', choices=TERRAIN_PROFILES, default='exact',
                    help='exact: the native board (default, unchanged); lite: stones as shallow-pit hfields, '
                         'all else identical (TERRAIN_LITE.md). Terrain construction only.')
@@ -174,9 +178,21 @@ def train():
         tagged_name(args.wandb_name, args.terrain_profile, '--wandb-name')
     env = RslRlVecEnvWrapper(Ame2Env(env_cfg, device=args.device), clip_actions=100.)
     try:
+        amp_cfg = None
+        if args.amp:
+            from .learning.cond_amp import CondAmpCfg
+            from dataclasses import replace as _replace
+            amp_cfg = CondAmpCfg()
+            if args.amp_style_weight is not None:
+                amp_cfg = _replace(amp_cfg, style_weight=args.amp_style_weight)
+            if args.amp_data_dir is not None:
+                amp_cfg = _replace(amp_cfg, data_dir=args.amp_data_dir)
+        elif args.amp_style_weight is not None or args.amp_data_dir is not None:
+            raise SystemExit('--amp-style-weight / --amp-data-dir need --amp')
         runner = TeacherRunner(env, run.to_dict(), str(log_dir), args.device, wandb_project=args.wandb_project,
                                micro_batches=args.micro_batches, diagnostics=args.diagnostics,
-                               stop_on_diagnostics=args.stop_on_diagnostics, stop_after=args.stop_after)
+                               stop_on_diagnostics=args.stop_on_diagnostics, stop_after=args.stop_after,
+                               amp_cfg=amp_cfg)
         runner.wandb_name, runner.wandb_group, runner.wandb_id = args.wandb_name, args.wandb_group, args.wandb_id
         runner.run_info = dict(terrain_profile=args.terrain_profile, stones=args.stones,
                                board_cols=args.board_cols or 60, num_envs=run.num_envs)

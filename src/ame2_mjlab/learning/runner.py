@@ -36,9 +36,10 @@ class TeacherRunner:
     wandb_group = None
     wandb_id = None
     run_info = None         # logging only: run settings (terrain profile, ...) for run_metadata.json and W&B config
+    amp = None              # optional terrain-conditioned AMP (learning/cond_amp.py)
 
     def __init__(self, env, train_cfg, log_dir=None, device='cpu', wandb_project=None, micro_batches=1,
-                 diagnostics=False, stop_on_diagnostics=False, stop_after=None):
+                 diagnostics=False, stop_on_diagnostics=False, stop_after=None, amp_cfg=None):
         self.env, self.cfg, self.device = env, train_cfg, device
         self.wandb_project = wandb_project
         self.wandb_run = None
@@ -48,10 +49,22 @@ class TeacherRunner:
         names = tuple(raw.reward_manager.active_terms)
         if names != REWARD_NAMES:
             raise ValueError('Expected the exact 23-term teacher reward order')
+        # Optional terrain-conditioned AMP (learning/cond_amp.py): one extra reward component and value
+        # head after the 23 AME-2 terms; the env, its rewards and observations are unchanged.
+        self.amp = None
+        if amp_cfg is not None:
+            from .cond_amp import CondAmp, STYLE_NAME
+            names = names+(STYLE_NAME,)
+            train_cfg = dict(train_cfg, reward_heads=len(names), amp=amp_cfg.to_dict())
+            self.cfg = train_cfg
+        self.reward_names = names
         self.metadata = checkpoint_metadata(self.layout, names, train_cfg.get('algorithm', {}).get('optimizer', 'Muon'))
-        actor, critic = build_models(self.layout.critic_dim, device)
+        actor, critic = build_models(self.layout.critic_dim, device, extra_value_heads=len(names)-23)
         obs = env.get_observations().to(device)
         self.storage = RolloutStorage(train_cfg['num_steps_per_env'], obs, names)
+        if amp_cfg is not None:
+            self.amp = CondAmp(env, amp_cfg, train_cfg['num_steps_per_env'], device)
+            print('AMP motion data minutes per group:', json.dumps(self.amp.motion.minutes()), flush=True)
         algorithm_cfg = PPOCfg(**train_cfg['algorithm']) if 'algorithm' in train_cfg else PPOCfg()
         # Resource scaling (docs/parity.md): entropy decay per update scaled to the run's horizon.
         from ame2_mjlab.resource_scaling import scaled_algorithm_cfg
@@ -74,7 +87,7 @@ class TeacherRunner:
             from ame2_mjlab.diagnostics import EnvProbe, TrainingDiagnostics
             from ame2_mjlab.hfield_contacts import current_hfield_contact_cap
             raw.ame2_probe = EnvProbe(raw)
-            self.diagnostics = TrainingDiagnostics(env, current_hfield_contact_cap(), names)
+            self.diagnostics = TrainingDiagnostics(env, current_hfield_contact_cap(), REWARD_NAMES)
             from ame2_mjlab.diagnostics import TunnelStopRule
             self.tunnel_rule = TunnelStopRule()
 
@@ -118,8 +131,12 @@ class TeacherRunner:
                 t_start = self._sync_time()
                 with torch.inference_mode():
                     for _ in range(self.cfg['num_steps_per_env']):
+                        if self.amp is not None:
+                            self.amp.pre_step()
                         actions = self.alg.act(obs)
                         next_obs, rewards, dones, extras = self.env.step(actions)
+                        if self.amp is not None:
+                            rewards, extras = self.add_style(rewards, dones, extras)
                         for key, value in extras.get('log', {}).items():
                             value = value.float().mean().item() if isinstance(value, torch.Tensor) else float(value)
                             episode_logs.setdefault(key, []).append(value)
@@ -139,6 +156,7 @@ class TeacherRunner:
                     self.storage.compute_returns(self.alg.critic(obs))
                 t_rollout = self._sync_time()
                 metrics = self.alg.update()
+                amp_scalars = self.amp.update() if self.amp is not None else {}
                 t_update = self._sync_time()
                 if str(self.device).startswith('cuda'):
                     # Return the update's cached blocks: the simulator (Warp) allocates outside PyTorch.
@@ -154,6 +172,7 @@ class TeacherRunner:
                 scalars['Perf/update_s'] = t_update-t_rollout
                 scalars['Perf/iteration_s'] = time.perf_counter()-t_start
                 scalars.update(self.minibatch_scalars())
+                scalars.update(amp_scalars)
                 if self.diagnostics is not None:
                     scalars.update(self.diagnostics.finish_iteration())
                 if done_len:
@@ -202,6 +221,14 @@ class TeacherRunner:
                 except Exception as exc:
                     print(f'W&B finish failed: {type(exc).__name__}: {exc}', flush=True)
                 self.wandb_run = None
+
+    def add_style(self, rewards, dones, extras):
+        """Append the AMP style component (after the 23 AME-2 components) and add it to the scalar reward."""
+        style = self.amp.post_step(dones)
+        comp = self.amp.component(style).to(extras['reward_components'].device)
+        extras = dict(extras, reward_components=torch.cat([extras['reward_components'], comp[:, None]], -1),
+                      reward_names=self.reward_names)
+        return rewards+comp.to(rewards.device), extras
 
     def log_tunnel_events(self, iteration):
         """One log line and one tunnel_events.jsonl row per tunnelling event (logging only)."""
@@ -296,6 +323,8 @@ class TeacherRunner:
     def save(self, path):
         state = dict(algorithm=self.alg.state_dict(), metadata=self.metadata,
                      iteration=self.current_learning_iteration, env_state=self.env_state())
+        if self.amp is not None:
+            state['amp'] = self.amp.state_dict()
         torch.save(state, path)
 
     def load(self, path, continue_run=False, **kwargs):
@@ -303,10 +332,24 @@ class TeacherRunner:
         if state['metadata'] != self.metadata:
             raise ValueError('Checkpoint reward/body/joint/source metadata mismatch')
         self.alg.load_state_dict(state['algorithm'])
+        if self.amp is not None and 'amp' in state:
+            self.amp.load_state_dict(state['amp'])
         self.current_learning_iteration = state['iteration']
         if continue_run:
             self.continue_run(state)
         return self.metadata
+
+    def load_policy(self, path):
+        """Actor weights only (evaluation): accepts a checkpoint whose reward names are this runner's
+        followed by extra terms (an AMP run's amp_style); everything else in the metadata must match."""
+        state = torch.load(path, map_location=self.device, weights_only=False)
+        meta, mine = dict(state['metadata']), dict(self.metadata)
+        names, own = meta.pop('reward_names'), mine.pop('reward_names')
+        if meta != mine or names[:len(own)] != own:
+            raise ValueError('Checkpoint body/joint/source metadata or AME-2 reward order mismatch')
+        self.alg.actor.load_state_dict(state['algorithm']['actor'])
+        self.current_learning_iteration = state['iteration']
+        return state['metadata']
 
     def get_inference_policy(self, device=None):
         actor = self.alg.actor.to(device or self.device).eval()
