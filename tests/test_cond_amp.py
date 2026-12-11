@@ -72,6 +72,18 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(mask[4, ca.GROUP_INDEX['gap']].item(), 1.)
 
 
+    def test_standing_only_near_goal(self):
+        """Policy side: still within 0.5 m of the goal -> standing; still at >= 0.5 m -> slow_forward.
+        Moving samples are unaffected; without a goal distance (expert labelling) standing stays."""
+        vel = torch.tensor([[0., 0, 0], [0., 0, 0], [0.02, 0, 1.], [.7, 0, 0]])
+        d = torch.tensor([.49, .5, 2., 3.])
+        avail = torch.ones(ca.NUM_GROUPS, dtype=torch.bool)
+        _, g, _ = ca.route_masks(vel, torch.zeros(4, dtype=torch.long), torch.tensor([-1]), avail, d)
+        self.assertEqual([ca.GROUPS[i] for i in g], ['standing', 'slow_forward', 'slow_forward', 'walk'])
+        _, g, _ = ca.route_masks(vel, torch.zeros(4, dtype=torch.long), torch.tensor([-1]), avail)
+        self.assertEqual([ca.GROUPS[i] for i in g], ['standing', 'standing', 'standing', 'walk'])
+
+
 class CriticTest(unittest.TestCase):
     def test_widened_critic_keeps_rng_and_23_heads(self):
         dim = nominal_layout().critic_dim

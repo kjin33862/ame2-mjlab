@@ -30,7 +30,9 @@ Changed for AME-2 (goal reaching, no velocity command):
 * Motion group: from the robot's own pelvis velocity (vx, vy in the heading frame, yaw rate),
   averaged over the last 0.5 s (fewer frames after a reset), through CondAMP-H's thresholds
   (:func:`command_group`). Expert windows are relabelled at load time with the same trailing mean and
-  thresholds (condamp-h-goal's rule); windows stored with a terrain group keep it.
+  thresholds (condamp-h-goal's rule); windows stored with a terrain group keep it. Policy samples
+  only: the standing group needs the goal within 0.5 m (d_xy < 0.5, AME-2's stand-at-goal radius);
+  farther out a would-be standing sample is routed to slow_forward (:data:`STANDING_GOAL_RADIUS`).
 * Terrain group from the env's board column family: stair_up -> stairs_up, stair_down ->
   stairs_down, stones and gap -> gap (CondAMP-H mapped stepping stones to gap); other families add
   none.
@@ -304,10 +306,20 @@ class MaskedReplayBuffer:
         return self.states[idx], self.next_states[idx], self.masks[idx]
 
 
-def route_masks(velocity, terrain_types, column_group, available):
+STANDING_GOAL_RADIUS = 0.5
+"""Policy samples get the standing group only within this goal distance (m, xy): AME-2's stand-at-goal
+radius. Farther out a would-be standing sample is routed to slow_forward, so standing still away from
+the goal earns no easy standing-style reward. Expert clips keep their labels."""
+
+
+def route_masks(velocity, terrain_types, column_group, available, goal_distance=None):
     """``velocity [B, 3]`` (vx, vy, wz), ``terrain_types [B]`` (board column), ``column_group [cols]``
-    (group index or -1), ``available [G]`` -> (mask [B, G], motion group [B], used_nearest [B])."""
+    (group index or -1), ``available [G]``, ``goal_distance [B]`` (xy, m; None = no standing rule)
+    -> (mask [B, G], motion group [B], used_nearest [B])."""
     cg, nearest = command_group(velocity[:, 0], velocity[:, 1], velocity[:, 2])
+    if goal_distance is not None:
+        far = (cg == GROUP_INDEX['standing']) & (goal_distance >= STANDING_GOAL_RADIUS)
+        cg = torch.where(far, torch.full_like(cg, GROUP_INDEX['slow_forward']), cg)
     b = velocity.shape[0]
     mask = torch.zeros(b, NUM_GROUPS, device=velocity.device)
     rows = torch.arange(b, device=velocity.device)
@@ -404,7 +416,9 @@ class CondAmp:
         self._amp_obs = self.robot_amp_obs()
         v = heading_velocity(d.root_link_quat_w, d.root_link_lin_vel_w, d.root_link_ang_vel_w)
         tt = self.env.scene.terrain.terrain_types.to(self.device)
-        self._mask, _, nearest = route_masks(self.vel_avg.push(v), tt, self.column_group, self.motion.available)
+        goal_d = self.env.command_manager.get_command('base_pose')[:, :2].norm(dim=1).to(self.device)
+        self._mask, _, nearest = route_masks(self.vel_avg.push(v), tt, self.column_group, self.motion.available,
+                                             goal_d)
         self._stats['nearest'] += nearest.float().sum().item()
         self._stats['envs'] += nearest.numel()
 

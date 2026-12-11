@@ -21,6 +21,11 @@ changed. There is no foothold penalty, AlphaNIST foothold or SGS.
   group comes from the robot's measured pelvis velocity instead: heading frame, 0.5 s trailing mean,
   CondAMP-H thresholds. Expert windows are relabelled at load time with the same rule (the
   condamp-h-goal rule). Windows that are stored with a terrain group keep that group.
+- **Standing only near the goal.** For policy samples, the standing group is allowed only when the
+  goal is within 0.5 m (d_xy < 0.5, AME-2's stand-at-goal radius). Farther out, a sample that would be
+  labelled standing is labelled slow_forward, so standing still away from the goal earns no easy
+  standing-style reward (about 22 over the 5 s before stagnation, against a -10 stagnation penalty).
+  Expert clips keep their labels.
 - **Terrain group.** It comes from the env's board column:
   - `stair_up` → stairs_up
   - `stair_down` → stairs_down
