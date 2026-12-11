@@ -93,11 +93,17 @@ class TeacherRunner:
                 # Scalars only (no media). Credentials come from the user's W&B login; never printed here.
                 import wandb
                 # group = run name, so the CPU eval watcher's run sits in the same W&B group
-                self.wandb_run = wandb.init(project=self.wandb_project, name=self.wandb_name or self.log_dir.name,
-                                            dir=str(self.log_dir), group=self.wandb_group or self.log_dir.name,
-                                            id=self.wandb_id,
-                                            config=dict(config=self.cfg, resource_scaling=self.resource_scaling,
-                                                        **run_info, **self.metadata), resume='allow')
+                # W&B errors are never fatal (logging only): an unreachable server at start means no W&B run,
+                # TensorBoard and the log file continue unchanged.
+                try:
+                    self.wandb_run = wandb.init(project=self.wandb_project, name=self.wandb_name or self.log_dir.name,
+                                                dir=str(self.log_dir), group=self.wandb_group or self.log_dir.name,
+                                                id=self.wandb_id,
+                                                config=dict(config=self.cfg, resource_scaling=self.resource_scaling,
+                                                            **run_info, **self.metadata), resume='allow')
+                except Exception as exc:
+                    print(f'W&B init failed, continuing without W&B: {type(exc).__name__}: {exc}', flush=True)
+                    self.wandb_run = None
         self.alg.actor.train(); self.alg.critic.train()
         obs = self.env.get_observations().to(self.device)
         start = self.current_learning_iteration
@@ -157,7 +163,10 @@ class TeacherRunner:
                     for key, value in scalars.items():
                         self.writer.add_scalar(key, value, iteration+1)
                 if self.wandb_run is not None:
-                    self.wandb_run.log(scalars, step=iteration+1)
+                    try:
+                        self.wandb_run.log(scalars, step=iteration+1)
+                    except Exception as exc:     # logging only; training continues
+                        print(f'W&B log failed at iteration {iteration+1}: {type(exc).__name__}: {exc}', flush=True)
                 if self.log_dir and (iteration+1)%self.cfg['save_interval'] == 0:
                     self.save(self.log_dir/f'model_{iteration+1}.pt')
                 if self.log_dir:
@@ -188,7 +197,11 @@ class TeacherRunner:
         finally:
             if self.writer: self.writer.close()
             if self.wandb_run is not None:
-                self.wandb_run.finish(); self.wandb_run = None
+                try:
+                    self.wandb_run.finish()
+                except Exception as exc:
+                    print(f'W&B finish failed: {type(exc).__name__}: {exc}', flush=True)
+                self.wandb_run = None
 
     def log_tunnel_events(self, iteration):
         """One log line and one tunnel_events.jsonl row per tunnelling event (logging only)."""

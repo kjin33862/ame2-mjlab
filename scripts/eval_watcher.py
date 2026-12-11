@@ -327,18 +327,23 @@ def main():
     wb = None
     if args.wandb_project and not args.once:
         import wandb
-        wb = wandb.init(project=args.wandb_project, name=args.wandb_name or f'{run_dir.name}_eval',
-                        group=args.wandb_group or run_dir.name,
-                        job_type='eval', dir=str(out_dir), resume='allow', id=args.wandb_id,
-                        config=dict(families=FAMILIES, rows=ROWS, per_tile=args.per_tile, stones=args.stones,
-                                    terrain_profile=args.terrain_profile))
+        try:   # W&B errors are never fatal: evals still go to results.jsonl and are re-logged on restart
+            wb = wandb.init(project=args.wandb_project, name=args.wandb_name or f'{run_dir.name}_eval',
+                            group=args.wandb_group or run_dir.name,
+                            job_type='eval', dir=str(out_dir), resume='allow', id=args.wandb_id,
+                            config=dict(families=FAMILIES, rows=ROWS, per_tile=args.per_tile, stones=args.stones,
+                                        terrain_profile=args.terrain_profile))
+        except Exception as exc:
+            print(f'W&B init failed, continuing without W&B: {type(exc).__name__}: {exc}', flush=True)
+            wb = None
+    if wb is not None:
         # Re-log evals whose rows never reached W&B (an uncommitted row is lost when the process stops).
         results = out_dir/'results.jsonl'
         for line in (results.read_text().splitlines() if results.exists() else []):
             row = json.loads(line)
             if row['iteration'] >= max(wb.step, wb.starting_step):   # next step the server accepts
                 print('re-logging eval', row['iteration'], flush=True)
-                log_eval(wb, row.pop('iteration'), row)
+                safe_log_eval(wb, row.pop('iteration'), row)
     print('eval watcher ready', run_dir, flush=True)
     if args.reeval_latest and not args.once:
         # One-off: re-run the latest saved checkpoint with the current eval (best-episode videos).
@@ -352,7 +357,7 @@ def main():
             if wb is not None:
                 # its step is already committed; W&B steps only increase, so log the videos alone
                 # (no metrics, so charts get no duplicate point) at the next free step
-                log_eval(wb, it, res, step=max(wb.step, wb.starting_step), videos_only=True)
+                safe_log_eval(wb, it, res, step=max(wb.step, wb.starting_step), videos_only=True)
     while True:
         if args.once:
             pending = [pathlib.Path(args.once)]
@@ -372,9 +377,17 @@ def main():
         if args.once:
             return
         if wb is not None:
-            log_eval(wb, it, res)
+            safe_log_eval(wb, it, res)
         evaluated.append(ckpt.name)
         done_file.write_text(json.dumps(evaluated))
+
+
+def safe_log_eval(wb, it, res, **kw):
+    """log_eval, never fatal (W&B unreachable): the row stays in results.jsonl."""
+    try:
+        log_eval(wb, it, res, **kw)
+    except Exception as exc:
+        print(f'W&B log failed for eval {it}: {type(exc).__name__}: {exc}', flush=True)
 
 
 def log_eval(wb, it, res, step=None, videos_only=False):
