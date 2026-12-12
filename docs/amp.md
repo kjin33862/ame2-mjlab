@@ -142,3 +142,31 @@ updated. On NaN/inf nothing is saved. Parameters are also checked for NaN/inf af
 - The share of slow_forward samples whose 0.5 s mean horizontal pelvis speed is below 0.1 m/s
   (marching in place), their mean style score, and the mean style score of all slow_forward samples.
 - The 0.5 s mean is the same measurement the routing uses.
+
+## Options for the next run (2026-12-12; all off by default)
+
+The defaults reproduce the running `lab_exact_amp_B1024_it10k` run. That run executes from the frozen
+snapshot `~/ame2_runs/amp_4783dcd`, so these changes cannot reach it. Diagnosis behind them: stair_up
+and stones success stayed at 0, with toe stubs at the first riser and feet into stone gaps. Hovering
+earned about 5x as much style as trying (13.5/s style against about 5/s of AME-2 task terms).
+
+| flag | effect | not AME-2? |
+|---|---|---|
+| `--amp-style-weight 4.0` | style weight (was 20.6) | AMP add-on |
+| `--amp-style-gate progress` | `cond_amp.ProgressGate`: style is paid only if the episode's minimum goal distance fell by at least 0.02 m over the last 1.0 s, or the goal is within 0.5 m; otherwise 0. Reset at episode start and on a new goal. Discriminator training is unchanged. Logged as `AMP/gate_paid_share` and `AMP/ungated_style_reward`. | AMP add-on |
+| `--amp-terrain-routing local` | `cond_amp.local_terrain_group` on the critic height scan (no drift). Reference = the lower of the two feet's ground heights; profile = highest hit within 0.12 m of the centre line. gap: a drop of at least 0.15 m (or no hit) that starts within 0.6 m ahead and is narrower than 0.6 m. Otherwise the first change of at least 4 cm within 0.6 m ahead gives stairs_up / stairs_down. Otherwise the mask has only the motion group. | AMP add-on |
+| `--amp-drop-broken-stairs` | leaves out `cond_amp.BROKEN_STAIRS_UP_CLIPS` (3 clips + mirrors = 6 of 22 stairs_up clips) | AMP data |
+| `--foot-clearance-weight -2.0` | `mdp/clearance.py`: AR025's one-sided `sum max(0, 0.10 - h) * \|v_xy\|`. h = foot site height above the highest critic-scan hit within 6 cm. Extra component `foot_clearance` with its own critic value head. | **changes AME-2's reward** |
+
+Clearance weight: on the recorded stair_up / stones rollouts (AMP model_3500 and baseline model_10000),
+the per-step cost has p99 0.25–0.26, so -2.0 gives a peak penalty of about 0.5/s. That is 10 % of
+the AME-2 task terms' mean (about 5/s). Its episode mean is 0.07–0.12/s, at most 0.18/s. -2.0 is also
+AR025's (mjlab's) weight.
+
+Next run (component order: 23 AME-2 terms, `foot_clearance`, `amp_style`):
+
+```bash
+... ame2-train --profile lab --terrain-profile exact --stones box --amp --amp-style-weight 4.0 \
+    --amp-style-gate progress --amp-terrain-routing local --amp-drop-broken-stairs \
+    --foot-clearance-weight -2.0 ...
+```

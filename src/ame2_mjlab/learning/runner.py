@@ -90,9 +90,11 @@ class TeacherRunner:
     wandb_id = None
     run_info = None         # logging only: run settings (terrain profile, ...) for run_metadata.json and W&B config
     amp = None              # optional terrain-conditioned AMP (learning/cond_amp.py)
+    clearance = None        # optional swing foot-clearance penalty (mdp/clearance.py)
 
     def __init__(self, env, train_cfg, log_dir=None, device='cpu', wandb_project=None, micro_batches=1,
-                 diagnostics=False, stop_on_diagnostics=False, stop_after=None, amp_cfg=None):
+                 diagnostics=False, stop_on_diagnostics=False, stop_after=None, amp_cfg=None,
+                 foot_clearance_weight=None):
         self.env, self.cfg, self.device = env, train_cfg, device
         self.wandb_project = wandb_project
         self.wandb_run = None
@@ -104,7 +106,13 @@ class TeacherRunner:
             raise ValueError('Expected the exact 23-term teacher reward order')
         # Optional terrain-conditioned AMP (learning/cond_amp.py): one extra reward component and value
         # head after the 23 AME-2 terms; the env, its rewards and observations are unchanged.
+        # Optional foot-clearance penalty (mdp/clearance.py): one more component, before amp_style.
         self.amp = None
+        if foot_clearance_weight is not None:
+            from ame2_mjlab.mdp.clearance import CLEARANCE_NAME
+            names = names+(CLEARANCE_NAME,)
+            train_cfg = dict(train_cfg, reward_heads=len(names), foot_clearance_weight=float(foot_clearance_weight))
+            self.cfg = train_cfg
         if amp_cfg is not None:
             from .cond_amp import CondAmp, STYLE_NAME
             names = names+(STYLE_NAME,)
@@ -115,9 +123,14 @@ class TeacherRunner:
         actor, critic = build_models(self.layout.critic_dim, device, extra_value_heads=len(names)-23)
         obs = env.get_observations().to(device)
         self.storage = RolloutStorage(train_cfg['num_steps_per_env'], obs, names)
+        if foot_clearance_weight is not None:
+            from ame2_mjlab.mdp.clearance import FootClearance
+            self.clearance = FootClearance(env, foot_clearance_weight)
         if amp_cfg is not None:
             self.amp = CondAmp(env, amp_cfg, train_cfg['num_steps_per_env'], device)
             print('AMP motion data minutes per group:', json.dumps(self.amp.motion.minutes()), flush=True)
+            if self.amp.motion.excluded:
+                print('AMP clips excluded:', ', '.join(self.amp.motion.excluded), flush=True)
         algorithm_cfg = PPOCfg(**train_cfg['algorithm']) if 'algorithm' in train_cfg else PPOCfg()
         # Resource scaling (docs/parity.md): entropy decay per update scaled to the run's horizon.
         from ame2_mjlab.resource_scaling import scaled_algorithm_cfg
@@ -193,6 +206,8 @@ class TeacherRunner:
                             self.amp.pre_step()
                         actions = self.alg.act(obs)
                         next_obs, rewards, dones, extras = self.env.step(actions)
+                        if self.clearance is not None:
+                            rewards, extras = self.add_component(rewards, extras, self.clearance.component(dones))
                         if self.amp is not None:
                             rewards, extras = self.add_style(rewards, dones, extras)
                         for key, value in extras.get('log', {}).items():
@@ -216,6 +231,8 @@ class TeacherRunner:
                 self._phase = 'update'          # parameters may be partially updated until 'logging'
                 metrics = self.alg.update()
                 amp_scalars = self.amp.update() if self.amp is not None else {}
+                if self.clearance is not None:
+                    amp_scalars.update(self.clearance.scalars())
                 self.check_finite_parameters()
                 t_update = self._sync_time()
                 if str(self.device).startswith('cuda'):
@@ -296,7 +313,12 @@ class TeacherRunner:
     def add_style(self, rewards, dones, extras):
         """Append the AMP style component (after the 23 AME-2 components) and add it to the scalar reward."""
         style = self.amp.post_step(dones)
-        comp = self.amp.component(style).to(extras['reward_components'].device)
+        return self.add_component(rewards, extras, self.amp.component(style))
+
+    def add_component(self, rewards, extras, comp):
+        """Append one extra reward component (``[B]``, already weighted and dt-scaled) and add it to the
+        scalar reward."""
+        comp = comp.to(extras['reward_components'].device)
         extras = dict(extras, reward_components=torch.cat([extras['reward_components'], comp[:, None]], -1),
                       reward_names=self.reward_names)
         return rewards+comp.to(rewards.device), extras

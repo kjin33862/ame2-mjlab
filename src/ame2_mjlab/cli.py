@@ -137,6 +137,17 @@ def train():
                    help='add the terrain-conditioned AMP style reward (learning/cond_amp.py, docs/amp.md)')
     p.add_argument('--amp-style-weight', type=float, default=None, help='style weight (default CondAmpCfg)')
     p.add_argument('--amp-data-dir', default=None, help='grouped motion data folder (default CondAmpCfg; read only)')
+    p.add_argument('--amp-style-gate', choices=('none', 'progress'), default=None,
+                   help='progress: pay style only while the episode minimum goal distance fell >= 0.02 m in the '
+                        'last 1 s, or within 0.5 m of the goal (cond_amp.ProgressGate; default none)')
+    p.add_argument('--amp-terrain-routing', choices=('column', 'local'), default=None,
+                   help='terrain group from the board column (default) or the height scan under/ahead of the '
+                        'robot (cond_amp.local_terrain_group)')
+    p.add_argument('--amp-drop-broken-stairs', action='store_true',
+                   help='leave out the 6 broken stairs_up clips (cond_amp.BROKEN_STAIRS_UP_CLIPS and mirrors)')
+    p.add_argument('--foot-clearance-weight', type=float, default=None,
+                   help='add the AR025 swing foot-clearance penalty with this (negative) weight '
+                        '(mdp/clearance.py; not AME-2; default off)')
     p.add_argument('--terrain-profile', choices=TERRAIN_PROFILES, default='exact',
                    help='exact: the native board (default, unchanged); lite: stones as shallow-pit hfields, '
                         'all else identical (TERRAIN_LITE.md). Terrain construction only.')
@@ -187,12 +198,23 @@ def train():
                 amp_cfg = _replace(amp_cfg, style_weight=args.amp_style_weight)
             if args.amp_data_dir is not None:
                 amp_cfg = _replace(amp_cfg, data_dir=args.amp_data_dir)
-        elif args.amp_style_weight is not None or args.amp_data_dir is not None:
-            raise SystemExit('--amp-style-weight / --amp-data-dir need --amp')
+            if args.amp_style_gate is not None:
+                amp_cfg = _replace(amp_cfg, style_gate=args.amp_style_gate)
+            if args.amp_terrain_routing is not None:
+                amp_cfg = _replace(amp_cfg, terrain_routing=args.amp_terrain_routing)
+            if args.amp_drop_broken_stairs:
+                from .learning.cond_amp import BROKEN_STAIRS_UP_CLIPS
+                amp_cfg = _replace(amp_cfg, exclude_clips=BROKEN_STAIRS_UP_CLIPS)
+        elif (args.amp_style_weight is not None or args.amp_data_dir is not None or args.amp_style_gate is not None
+              or args.amp_terrain_routing is not None or args.amp_drop_broken_stairs):
+            raise SystemExit('--amp-style-weight / --amp-data-dir / --amp-style-gate / --amp-terrain-routing / '
+                             '--amp-drop-broken-stairs need --amp')
+        if args.foot_clearance_weight is not None and args.foot_clearance_weight > 0:
+            raise SystemExit('--foot-clearance-weight is a penalty weight: pass a value <= 0')
         runner = TeacherRunner(env, run.to_dict(), str(log_dir), args.device, wandb_project=args.wandb_project,
                                micro_batches=args.micro_batches, diagnostics=args.diagnostics,
                                stop_on_diagnostics=args.stop_on_diagnostics, stop_after=args.stop_after,
-                               amp_cfg=amp_cfg)
+                               amp_cfg=amp_cfg, foot_clearance_weight=args.foot_clearance_weight)
         runner.wandb_name, runner.wandb_group, runner.wandb_id = args.wandb_name, args.wandb_group, args.wandb_id
         runner.run_info = dict(terrain_profile=args.terrain_profile, stones=args.stones,
                                board_cols=args.board_cols or 60, num_envs=run.num_envs)

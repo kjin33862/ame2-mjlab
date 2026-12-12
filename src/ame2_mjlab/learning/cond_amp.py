@@ -41,6 +41,18 @@ Changed for AME-2 (goal reaching, no velocity command):
   the env, its observations and terminations are untouched.
 * Random draws use the module's own generator, so the global RNG stream (env resets, PPO) is the
   same as without AMP.
+
+Options, all off by default (the defaults are the run above, unchanged):
+
+* ``style_gate='progress'`` (:class:`ProgressGate`): style is paid only while the agent is making
+  progress toward the goal. Per env, track the episode's minimum goal distance ``d_min`` (reset at
+  episode start and on a new goal). Pay when ``d_min`` fell by at least 0.02 m over the last 1.0 s,
+  or when the goal is within 0.5 m; otherwise pay 0. The discriminator, its replay buffer and its
+  training are unchanged.
+* ``terrain_routing='local'`` (:func:`local_terrain_group`): the terrain group comes from the
+  ground under and ahead of the robot (critic height scan), not from the board column.
+* ``exclude_clips``: clip names (mirrors follow) left out of the expert data, e.g.
+  :data:`BROKEN_STAIRS_UP_CLIPS`.
 """
 from __future__ import annotations
 
@@ -171,16 +183,24 @@ def trailing_mean(v, window):
 
 
 # ------------------------------------------------------------------ data
+BROKEN_STAIRS_UP_CLIPS = ('stairs_climbing_jog_up_start_R_002__A300', 'stairs_climbing_jog_up_start_R_003__A300',
+                          'stairs_climbing_jog_up_start_R_103__A301')
+"""stairs_up clips with implausible feet (a per-foot rise over 0.45 m between stances, or the toe
+below the next tread); with their ``_M`` mirrors these are 6 of the 22 stairs_up clips."""
+
+
 class GroupedMotionData:
     """All clips as one ``[N, D]`` AMP-frame tensor; per group, the indices of frames that start a
     window of that group (next frame = index + 1, same clip). Motion windows are relabelled with the
     trailing-mean velocity and CondAMP-H's thresholds; windows stored with a terrain group keep it."""
 
-    def __init__(self, data_dir, all_body_names, window=25, device='cpu', generator=None):
+    def __init__(self, data_dir, all_body_names, window=25, device='cpu', generator=None, exclude=()):
         data_dir = Path(data_dir)
         index = json.loads((data_dir/'index.json').read_text())
         dropped_file = data_dir/'user_dropped.json'
         dropped = set(json.loads(dropped_file.read_text())) if dropped_file.exists() else set()
+        dropped |= {c.removesuffix('_M') for c in exclude}
+        self.excluded = sorted(r['clip'] for r in index if r['clip'].removesuffix('_M') in dropped)
         names = list(all_body_names)
         body_ids = [names.index(n) for n in AMP_BODY_NAMES]
         anchor, root = names.index(AMP_ANCHOR_NAME), names.index(ROOT_BODY_NAME)
@@ -312,9 +332,10 @@ radius. Farther out a would-be standing sample is routed to slow_forward, so sta
 the goal earns no easy standing-style reward. Expert clips keep their labels."""
 
 
-def route_masks(velocity, terrain_types, column_group, available, goal_distance=None):
+def route_masks(velocity, terrain_types, column_group, available, goal_distance=None, terrain_group=None):
     """``velocity [B, 3]`` (vx, vy, wz), ``terrain_types [B]`` (board column), ``column_group [cols]``
-    (group index or -1), ``available [G]``, ``goal_distance [B]`` (xy, m; None = no standing rule)
+    (group index or -1), ``available [G]``, ``goal_distance [B]`` (xy, m; None = no standing rule),
+    ``terrain_group [B]`` (group index or -1, from :func:`local_terrain_group`; None = from the column)
     -> (mask [B, G], motion group [B], used_nearest [B])."""
     cg, nearest = command_group(velocity[:, 0], velocity[:, 1], velocity[:, 2])
     if goal_distance is not None:
@@ -324,11 +345,98 @@ def route_masks(velocity, terrain_types, column_group, available, goal_distance=
     mask = torch.zeros(b, NUM_GROUPS, device=velocity.device)
     rows = torch.arange(b, device=velocity.device)
     mask[rows, cg] = 1.0
-    tg = column_group[terrain_types]
+    tg = column_group[terrain_types] if terrain_group is None else terrain_group
     has = (tg >= 0) & available[tg.clamp(min=0)]
     r = torch.nonzero(has).squeeze(-1)
     mask[r, tg[r]] = 1.0
     return mask, cg, nearest
+
+
+# ------------------------------------------------------------------ local terrain routing
+STEP_HEIGHT = 0.04
+"""m: a terrain change of at least this much within :data:`LOOKAHEAD` is a step up / down."""
+GAP_DEPTH = 0.15
+"""m: ground at least this far below the feet (or no hit) is a drop."""
+GAP_MAX_WIDTH = 0.6
+"""m: a drop that starts within :data:`LOOKAHEAD` and has ground again within this width is a gap."""
+LOOKAHEAD = 0.6
+"""m ahead of the pelvis (heading frame)."""
+BAND_HALF_WIDTH = 0.12
+"""m: the profile ahead is the highest hit across this half-width of the centre line."""
+
+
+def local_terrain_group(x, profile, ref):
+    """``x [X]`` ascending distances ahead of the pelvis (m), ``profile [B, X]`` terrain height there
+    (NaN = no hit), ``ref [B]`` ground height under the feet -> ``[B]`` group index or -1.
+
+    gap: a drop (at least :data:`GAP_DEPTH` below ``ref``, or no hit) starts within
+    :data:`LOOKAHEAD` and ground comes back within :data:`GAP_MAX_WIDTH` of where it starts.
+    Otherwise the first point within the lookahead that differs from ``ref`` by at least
+    :data:`STEP_HEIGHT` (no hit counts as down) gives stairs_up (higher) or stairs_down (lower).
+    Otherwise -1 (no terrain group: the mask has only the motion group)."""
+    b, n = profile.shape
+    rel = profile-ref[:, None]
+    miss = torch.isnan(rel)
+    idx = torch.arange(n, device=profile.device).expand(b, n)
+    ahead = (x > 0).expand(b, n)
+    within = ahead & (x <= LOOKAHEAD + 1e-6)
+    big = torch.full_like(idx, n)
+    low = miss | (rel < -GAP_DEPTH)
+    start = torch.where(low & ahead, idx, big).amin(1)                                 # first drop
+    back = torch.where(~low & (idx > start[:, None]), idx, big).amin(1)                # ground again
+    has_start = start < n
+    has_back = back < n
+    xs = x[start.clamp(max=n-1)]
+    xb = x[back.clamp(max=n-1)]
+    gap = has_start & has_back & (xs <= LOOKAHEAD + 1e-6) & (xb-xs < GAP_MAX_WIDTH - 1e-6)
+    sig = within & (miss | (rel.abs() >= STEP_HEIGHT))
+    first = torch.where(sig, idx, big).amin(1)
+    has_first = first < n
+    fr = rel.gather(1, first.clamp(max=n-1)[:, None]).squeeze(1)
+    up = has_first & (fr > 0)                                                          # NaN > 0 is False
+    out = torch.full((b,), -1, dtype=torch.long, device=profile.device)
+    out[has_first & ~up] = GROUP_INDEX['stairs_down']
+    out[up] = GROUP_INDEX['stairs_up']
+    out[gap] = GROUP_INDEX['gap']
+    return out
+
+
+def scan_profile(hit_z, grid_xy, half_width=BAND_HALF_WIDTH):
+    """``hit_z [B, NX, NY]`` (NaN = no hit) on the yaw-aligned grid ``grid_xy [NX, NY, 2]`` (x ahead of
+    the pelvis, ascending) -> ``(x [NX], profile [B, NX])``: per x, the highest hit with
+    ``|y| <= half_width`` (NaN if none)."""
+    band = grid_xy[0, :, 1].abs() <= half_width + 1e-6
+    z = hit_z[:, :, band]
+    zz = torch.where(torch.isnan(z), torch.full_like(z, -torch.inf), z).amax(-1)
+    return grid_xy[:, 0, 0], torch.where(torch.isfinite(zz), zz, torch.full_like(zz, torch.nan))
+
+
+# ------------------------------------------------------------------ task-conditioned style
+class ProgressGate:
+    """Per env: pay style only while the episode's minimum goal distance keeps falling.
+
+    ``update(d, restart)`` once per policy step with the goal distance ``d [B]`` before acting, and
+    ``restart [B]`` true at the first step of an episode or after a new goal. It returns ``paid [B]``:
+    ``d_min`` (the minimum of ``d`` since the restart) fell by at least ``min_progress`` relative to
+    ``window`` steps earlier (or since the restart, when that is more recent), or ``d < near``."""
+
+    def __init__(self, num_envs, window, device, min_progress=0.02, near=STANDING_GOAL_RADIUS):
+        self.window, self.min_progress, self.near = int(window), float(min_progress), float(near)
+        self.hist = torch.zeros(self.window, num_envs, device=device)
+        self.d_min = torch.zeros(num_envs, device=device)
+        self.started = torch.zeros(num_envs, dtype=torch.bool, device=device)
+        self.ptr = 0
+
+    def update(self, d, restart):
+        restart = restart.bool() | ~self.started
+        self.d_min = torch.where(restart, d, torch.minimum(self.d_min, d))
+        self.hist[:, restart] = d[restart]
+        old = self.hist[self.ptr]                    # d_min ``window`` steps ago (or at the restart)
+        paid = (old-self.d_min >= self.min_progress - 1e-6) | (d < self.near)
+        self.hist[self.ptr] = self.d_min
+        self.ptr = (self.ptr+1) % self.window
+        self.started[:] = True
+        return paid
 
 
 # ------------------------------------------------------------------ algorithm
@@ -352,6 +460,11 @@ class CondAmpCfg:
     trunk_weight_decay: float = 1e-3
     head_weight_decay: float = 1e-1
     seed: int = 42
+    style_gate: str = 'none'            # 'none' | 'progress' (ProgressGate)
+    gate_window_s: float = 1.0
+    gate_min_progress: float = 0.02
+    terrain_routing: str = 'column'     # 'column' (board family) | 'local' (local_terrain_group)
+    exclude_clips: tuple = ()           # clip names left out (mirrors follow), e.g. BROKEN_STAIRS_UP_CLIPS
 
     def to_dict(self):
         return asdict(self)
@@ -379,7 +492,26 @@ class CondAmp:
         self.generator = torch.Generator(device=device)
         self.generator.manual_seed(cfg.seed)
         window = round(cfg.vel_window_s/self.dt)
-        self.motion = GroupedMotionData(resolve_data_dir(cfg.data_dir), names, window, device, self.generator)
+        if cfg.style_gate not in ('none', 'progress'):
+            raise ValueError(f'style_gate {cfg.style_gate!r}')
+        if cfg.terrain_routing not in ('column', 'local'):
+            raise ValueError(f'terrain_routing {cfg.terrain_routing!r}')
+        self.motion = GroupedMotionData(resolve_data_dir(cfg.data_dir), names, window, device, self.generator,
+                                        exclude=cfg.exclude_clips)
+        if cfg.exclude_clips and len(self.motion.excluded) != 2*len(cfg.exclude_clips):
+            raise ValueError(f'exclude_clips matched {self.motion.excluded}')
+        self.gate = None
+        if cfg.style_gate == 'progress':
+            self.gate = ProgressGate(raw.num_envs, round(cfg.gate_window_s/self.dt), device, cfg.gate_min_progress)
+            self._restart = torch.ones(raw.num_envs, dtype=torch.bool, device=device)
+            self._last_target = None
+        self._paid = None
+        if cfg.terrain_routing == 'local':
+            from ame2_mjlab.mdp.clearance import FOOT_SITES
+            from ame2_mjlab.sensors.height_scan import grid_coordinates
+            sites = list(robot.site_names)
+            self._foot_sites = [sites.index(n) for n in FOOT_SITES]
+            self._grid = grid_coordinates(device)
         missing = [g for g in COMMAND_GROUPS if not bool(self.motion.available[GROUP_INDEX[g]])]
         if missing:
             raise ValueError(f'motion groups without expert windows: {missing}')
@@ -419,13 +551,41 @@ class CondAmp:
         tt = self.env.scene.terrain.terrain_types.to(self.device)
         goal_d = self.env.command_manager.get_command('base_pose')[:, :2].norm(dim=1).to(self.device)
         mean_v = self.vel_avg.push(v)
-        self._mask, cg, nearest = route_masks(mean_v, tt, self.column_group, self.motion.available, goal_d)
+        local = self.local_terrain_groups() if self.cfg.terrain_routing == 'local' else None
+        self._mask, cg, nearest = route_masks(mean_v, tt, self.column_group, self.motion.available, goal_d, local)
+        if self.gate is not None:
+            target = self.env.command_manager.get_term('base_pose').target.to(self.device)
+            restart = self._restart.clone()
+            if self._last_target is not None:
+                restart |= (target-self._last_target).abs().amax(-1) > 1e-4
+            self._last_target = target.clone()
+            self._paid = self.gate.update(goal_d, restart)
+            self._restart[:] = False
         # diagnostics only: slow_forward samples whose 0.5 s mean horizontal pelvis speed is < 0.1 m/s
         # (marching in place; these are the far-from-goal samples rerouted from standing)
         self._slow = cg == GROUP_INDEX['slow_forward']
         self._slow_still = self._slow & (mean_v[:, :2].norm(dim=1) < SLOW_STILL_SPEED)
         self._stats['nearest'] += nearest.float().sum().item()
         self._stats['envs'] += nearest.numel()
+
+    @torch.no_grad()
+    def local_terrain_groups(self):
+        """``[B]`` group index or -1 from the critic height scan (no drift): reference = the lower of
+        the two feet's ground heights (``clearance.ground_under``), profile = :func:`scan_profile`."""
+        from ame2_mjlab.mdp.clearance import ground_under
+        scan = self.env.scene['height_scanner_critic'].data
+        valid = scan.distances >= 0
+        nx, ny = self._grid.shape[:2]
+        hit_z = torch.where(valid, scan.hit_pos_w[..., 2], torch.full_like(scan.hit_pos_w[..., 2], torch.nan))
+        x, profile = scan_profile(hit_z.reshape(-1, nx, ny), self._grid)
+        feet = self._robot.data.site_pos_w[:, self._foot_sites, :2]
+        g = ground_under(feet, scan.hit_pos_w, valid)
+        ref = torch.where(torch.isnan(g), torch.full_like(g, torch.inf), g).amin(1)
+        fallback = profile[:, int(torch.argmin(x.abs()))]
+        ref = torch.where(torch.isfinite(ref), ref, fallback)
+        out = local_terrain_group(x, profile, ref)
+        out[torch.isnan(ref)] = -1
+        return out
 
     @torch.no_grad()
     def style_reward(self, s, s_next, mask):
@@ -443,6 +603,12 @@ class CondAmp:
         style, d = self.style_reward(self._amp_obs, nxt, self._mask)
         self.buffer.insert(self._amp_obs, nxt, self._mask)
         self.vel_avg.reset(done)
+        if self.gate is not None:
+            self._stats['ungated_style'] += style.mean().item()
+            self._stats['paid'] += self._paid.float().mean().item()
+            style = style*self._paid.float()
+            self._restart |= done
+            self._paid = None
         st, m = self._stats, self._mask.double()
         st['style'] += style.mean().item(); st['d_policy_rollout'] += d.mean().item(); st['n'] += 1
         st['g_style'] += (m*style.double()[:, None]).sum(0).cpu()
@@ -461,7 +627,7 @@ class CondAmp:
     def _reset_stats(self):
         z = lambda: torch.zeros(NUM_GROUPS, dtype=torch.float64)  # noqa: E731
         self._stats = dict(style=0.0, d_policy_rollout=0.0, n=0, nearest=0.0, envs=0, g_style=z(), g_n=z(),
-                           slow_n=0.0, slow_style=0.0, still_n=0.0, still_style=0.0)
+                           slow_n=0.0, slow_style=0.0, still_n=0.0, still_style=0.0, ungated_style=0.0, paid=0.0)
 
     def update(self):
         cfg = self.cfg
@@ -502,6 +668,9 @@ class CondAmp:
             out['AMP/style_reward'] = st['style']/st['n']            # mean r_style per step, in [0, 1]
             out['AMP/style_component'] = self.cfg.style_weight*out['AMP/style_reward']   # per second
             out['AMP/d_policy_rollout'] = st['d_policy_rollout']/st['n']
+            if self.gate is not None:
+                out['AMP/ungated_style_reward'] = st['ungated_style']/st['n']
+                out['AMP/gate_paid_share'] = st['paid']/st['n']
         out['AMP/nearest_rule_share'] = st['nearest']/max(st['envs'], 1)
         out['AMP/slow_forward_still_share'] = st['still_n']/max(st['slow_n'], 1)
         out['AMP/slow_forward_still_style'] = st['still_style']/st['still_n'] if st['still_n'] else float('nan')
