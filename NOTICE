@@ -1,0 +1,133 @@
+AME-2 on mjlab
+===============
+This repository is distributed under GPL-3.0-only; see LICENSE.
+
+AME-2 upstream: leggedrobotics/ame2_minimal
+https://github.com/leggedrobotics/ame2_minimal
+Revision: 34b6fe9eae6ff2c599ca6ecffa24c76e9bce8148 (34b6fe9)
+Upstream repository license: GPL-3.0.
+
+Files copied or adapted:
+- LICENSE <- upstream LICENSE (verbatim GPL version 3 license text).
+- docs/dev_log/PORT.md <- inventory and behavioral descriptions derived from the upstream
+  source files identified with file:line references in that document.
+- LICENSES/rsl_rl-BSD-3-Clause.txt <- upstream rsl_rl/LICENSE (verbatim).
+- LICENSES/isaaclab-BSD-3-Clause.txt <- upstream
+  licenses/dependencies/isaaclab-license.txt (verbatim).
+- docs/parity.md <- inherited Isaac helper behavior and AME-2 event semantics
+  verified against the committed source revisions recorded in
+  docs/dev_log/PORT.md.
+- scripts/tools/robot_manifest.py invokes the external mjlab G1 factory and Entity
+  compiler; docs/robot_manifest.json records the resulting nominal model metadata.
+  No robot asset is copied.
+
+Some upstream files retain Isaac Lab BSD-3-Clause headers, copyright
+2022-2025 or 2022-2026 The Isaac Lab Project Developers; preserve their original
+headers and applicable license text when adapting implementation.
+The bundled RSL-RL license credits ETH Zurich and NVIDIA CORPORATION & AFFILIATES
+(2026); its full terms are retained in LICENSES/rsl_rl-BSD-3-Clause.txt.
+
+Historical inventory reference in docs/dev_log/PORT.md: an earlier private
+reference project at aa8f1c8b6e421de6a094f26948d5ba1a6187586f. No implementation from
+that project is copied or imported.
+mjlab remains an external Apache-2.0 dependency; no robot assets are vendored.
+
+Supplemental inherited-helper reference: Isaac Lab 2.3.2,
+isaac-sim/IsaacLab at a859a5f9d29c3afcfe05f77735e3aaf167c0894e.
+The actual inherited-helper adaptations are identified below.
+
+Stage 2 actual adaptations (targets relative to src/ame2_mjlab/):
+- terrains/generators.py <- A ame2/ame2/tasks/custom_terrains.py, geometry
+  and configuration classes retained, replacing only Isaac imports.
+- terrains/config.py <- A ame2/ame2/tasks/terrains.py, all 16 entries retained.
+- terrains/height_field.py <- I terrains/height_field/utils.py (conversion and
+  steep-edge behavior retained).
+- terrains/geometry.py: make_border <- I terrains/trimesh/utils.py; local
+  dataclass configuration adapters replace the Isaac runtime dependency.
+- terrains/flat_patches.py <- I terrains/utils.py:find_flat_patches, adapted to
+  a local CPU Warp raycaster with identical ring/rejection rules.
+- terrains/allocation.py <- I terrains/terrain_generator.py column allocation,
+  per-row difficulty distribution, centering and placement semantics.
+- tests/source_fixtures.py reads source code in memory to check parity; generated
+  mesh/patch arrays and fixtures are not stored in Git.
+A and I revisions are those listed above and in docs/dev_log/PORT.md. Original BSD headers
+are retained; full Isaac license is in LICENSES/isaaclab-BSD-3-Clause.txt.
+
+Stage 3 actual adaptations (targets relative to src/ame2_mjlab/):
+- mdp/actions.py <- A ame2/ame2/tasks/mdp/actions.py, inclusive reset delay,
+  processed-action history seeding and physics-substep history advancement.
+- sensors/acceleration.py <- A ame2/ame2/tasks/mdp/acceleration.py, lazy link
+  finite differences, elapsed sensor time, COM reset seed and two-update blanking.
+- sensors/height_scan.py <- A ame2/ame2/tasks/mdp/observations.py mapping/void
+  kernels and I ray grid/reference conventions, with pinned mjlab ray adapters.
+- sensors/contacts.py maps pinned mjlab all-link and pair-filtered sensor APIs;
+  the aggregation formulas are derived from A tasks/mdp/rewards.py.
+- tasks/g1/robot.py selects the external mjlab asset and resolves its names and
+  ElectricActuator velocity specs. No nominal gain, pose or asset is replaced.
+
+Stage 4 actual adaptations (targets relative to src/ame2_mjlab/):
+- mdp/rewards.py <- all active functions in A tasks/mdp/rewards.py; source
+  formula/weight/order parity is checked against committed code/config fixtures.
+- mdp/terminations.py <- A tasks/mdp/terminations.py, all five active guards.
+- mdp/commands.py <- A tasks/mdp/commands.py and I pose_2d_command.py inherited
+  pose updates/metrics; sampling is vectorized without changing probabilities.
+- mdp/observations.py <- A tasks/mdp/observations.py, teacher groups only.
+- mdp/curriculums.py <- A tasks/mdp/curriculums.py active teacher schedules and
+  goal terrain ladder; I terrain_importer.py rollover and explicit reset wiring.
+- mdp/events.py <- A tasks/mdp/events.py active startup/reset distributions,
+  mapped onto mjlab model fields and explicit link-pose/COM-velocity writes.
+- mdp/symmetry.py <- A tasks/mdp/symmetry.py reflection conventions, replacing
+  hard-coded offsets with the actual 29-joint axes/body manifest.
+- mdp/state.py is a local simulator boundary; no upstream simulator is imported.
+- docs/body_selection_manifest.json and scripts/tools/body_selection_manifest.py
+  record model metadata and merged selectors.
+No code from the ame_mjlab projects has been copied or imported.
+
+Stage 5 actual adaptations (targets relative to src/ame2_mjlab/):
+- learning/modules.py <- A rsl_rl/rsl_rl/modules/ame2_modules.py, tensor math
+  copied unchanged, including MLPs and math SDPA attention wrapper.
+- learning/models.py <- A rsl_rl/rsl_rl/models/AME2_models.py: AME2Model,
+  MoEModel and _TorchAME2Model only; dimensions/TensorDict factory adapted.
+  The export wrapper uses Identity on the unsquashed Gaussian mean instead of
+  calling a nonexistent Normal.as_deterministic_output_module method.
+  No student, gaze crop, normalization or auxiliary architecture is included.
+The upstream RSL-RL BSD terms are retained in LICENSES/rsl_rl-BSD-3-Clause.txt.
+
+Stage 6 actual adaptations (targets relative to src/ame2_mjlab/):
+- learning/storage.py <- A rsl_rl/rsl_rl/storage/rollout_storage.py teacher RL
+  buffers/minibatches; source GAE from algorithms/ppo.py.
+- learning/ppo.py <- A rsl_rl/rsl_rl/algorithms/ppo.py teacher loss/update,
+  optimizer, timeout bridge, per-head values and critic-only symmetry paths.
+- learning/runner.py <- A rsl_rl/rsl_rl/runners/on_policy_runner.py teacher
+  rollout/save/load/export flow, with local metadata guards, exact completed
+  updates and optimizer state, with source entropy/LR/RNG load semantics. No distributed, RND
+  or distillation implementation is included.
+- learning/muon.py <- A rsl_rl/rsl_rl/utils/muon.py, copied with only the
+  Newton-Schulz working dtype changed from bf16 to fp32 for RTX 2080 Ti.
+Original ETH Zurich/NVIDIA BSD headers are preserved on these adaptations.
+
+Stage 7 actual adaptations (targets relative to src/ame2_mjlab/):
+- tasks/g1/env_cfg.py and rl_cfg.py <- A ame2/ame2/tasks/ame2_env_cfg.py,
+  tasks/agents/rsl_rl_ppo_cfg.py and task registration: active teacher assembly,
+  source play settings, and explicit source/lab resource profiles.
+- tasks/g1/environment.py <- mjlab src/mjlab/envs/manager_based_rl_env.py
+  initialization, retaining its inherited step/reset lifecycle with local state,
+  source reward-vector capture and validation guards.
+- terrains/entity.py <- mjlab Scene/TerrainEntity import and initialization APIs,
+  I terrain placement/rollover semantics and A source geometry configuration.
+- sensors/contacts.py <- mjlab src/mjlab/sensor/contact_sensor.py timer/history
+  lifecycle, with source force-based contact detection.
+- sensors/contact_bank.py uses the pinned external mujoco-warp contact-force
+  decoder API for all-body and pair-filtered physical forces, including static
+  triangle surfaces. No installed dependency source is patched.
+- terrains/collision.py is local source-mesh collision conversion: proven convex
+  pieces or exact static surface triangles, with no convex-hull fallback.
+- cli.py, scripts/{train,play}.py and scripts/tools/check_backend.py are local
+  integration wrappers.
+
+mjlab upstream: https://github.com/mujocolab/mjlab
+Revision: 898a700514f8d3c92146ec158190e6f2e4d8c11a
+Copyright 2025, The mjlab Developers. Apache-2.0 terms are retained in
+LICENSES/mjlab-Apache-2.0.txt. Nominal G1 assets, gains, scale and default pose
+are selected from the external dependency and are not vendored here.
+
